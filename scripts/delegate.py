@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import ipaddress
 import json
 import os
@@ -147,7 +148,14 @@ def command_prefix(explicit: Optional[str]) -> list:
     if candidate:
         return [candidate]
     if os.name == "nt":
-        fallback = Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@opencode/cli/bin/opencode.exe"
+        for fallback in (
+            Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@opencode/cli/bin/opencode.exe",
+            Path.home() / ".opencode/bin/opencode.exe",
+        ):
+            if fallback.is_file():
+                return [str(fallback)]
+    else:
+        fallback = Path.home() / ".opencode/bin/opencode"
         if fallback.is_file():
             return [str(fallback)]
     raise ValueError("OpenCode executable not found; provide --opencode with its absolute path")
@@ -248,12 +256,22 @@ def backend_from_args(args: argparse.Namespace) -> dict:
     return {"kind": "service", "server": None}
 
 
+def workspace_key(workspace: object) -> str:
+    return hashlib.sha256(os.path.normcase(str(Path(str(workspace)).resolve())).encode("utf-8")).hexdigest()[:24]
+
+
+def bridge_dir(state_dir: Path, workspace: object) -> Path:
+    return Path(state_dir) / "bridge" / workspace_key(workspace)
+
+
 def _opencode_config_service_path() -> Path:
-    return Path.home() / ".config" / "opencode" / "service.json"
+    base = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else (Path.home() / ".config")
+    return base / "opencode" / "service.json"
 
 
 def _opencode_state_service_path() -> Path:
-    return Path.home() / ".local" / "state" / "opencode" / "service.json"
+    base = Path(os.environ["XDG_STATE_HOME"]) if os.environ.get("XDG_STATE_HOME") else (Path.home() / ".local" / "state")
+    return base / "opencode" / "service.json"
 
 
 def is_real_opencode_prefix(prefix: list) -> bool:
@@ -648,13 +666,15 @@ class StreamRunner:
                  on_tick: Callable[[float], None],
                  stall_timeout: float = DEFAULT_STALL_SECONDS,
                  cpu_probe: Optional[Callable[[int], Optional[float]]] = None,
-                 env: Optional[dict] = None):
+                 env: Optional[dict] = None,
+                 should_abort: Optional[Callable[[], Optional[str]]] = None):
         self.command = command
         self.cwd = cwd
         self.timeout = timeout
         self.stall_timeout = stall_timeout
         self.cpu_probe = cpu_probe or tree_cpu_seconds
         self.env = env
+        self.should_abort = should_abort
         self.last_output_at = time.monotonic()
         self.silent_seconds = 0.0
         self._cpu_baseline: Optional[float] = None
@@ -739,17 +759,28 @@ class StreamRunner:
             err_thread.start()
             # Baseline the CPU counter so the first stall probe has a real delta to compare.
             self._cpu_baseline = self.cpu_probe(process.pid)
+            last_tick = started
             while True:
+                wait_slice = 0.5 if self.should_abort is not None else HEARTBEAT_INTERVAL
                 try:
-                    process.wait(timeout=HEARTBEAT_INTERVAL)
+                    process.wait(timeout=wait_slice)
                     break
                 except subprocess.TimeoutExpired:
                     if self.reader_errors:
                         kill_tree(process)
                         reap(process)
                         break
+                    if self.should_abort is not None:
+                        abort_reason = self.should_abort()
+                        if abort_reason:
+                            termination = abort_reason
+                            kill_tree(process)
+                            reap(process)
+                            break
                     now = time.monotonic()
-                    self.on_tick(now - started)
+                    if now - last_tick >= HEARTBEAT_INTERVAL:
+                        last_tick = now
+                        self.on_tick(now - started)
                     reason = self._termination_reason(now, started)
                     if reason:
                         termination = reason
@@ -1072,6 +1103,35 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
     events_file = events_path.open("w", encoding="utf-8", newline="")
     stderr_file = stderr_path.open("w", encoding="utf-8", newline="")
 
+    state_root = Path(args.state_dir).resolve()
+    bridge = bridge_dir(state_root, workspace)
+    bridge.mkdir(parents=True, exist_ok=True)
+    active_marker_holder: list[Optional[Path]] = [None]
+    takeover_holder: list[Optional[Path]] = [None]
+
+    def publish_active(sid: Optional[str]) -> None:
+        if not sid or active_marker_holder[0] is not None:
+            return
+        marker = bridge / f"delegation-{sid}.json"
+        takeover = bridge / f"takeover-{sid}.json"
+        takeover.unlink(missing_ok=True)
+        write_json(marker, {
+            "session_id": sid,
+            "task": args.task,
+            "title": TITLE_PREFIX + args.task,
+            "pid": os.getpid(),
+            "started_at_ms": int(time.time() * 1000),
+            "active": True,
+        })
+        active_marker_holder[0] = marker
+        takeover_holder[0] = takeover
+
+    def check_takeover() -> Optional[str]:
+        tk = takeover_holder[0]
+        if tk is not None and tk.exists():
+            return "human_takeover"
+        return None
+
     def on_stdout(line: str) -> None:
         events_file.write(line)          # IO failure here propagates as a reader error
         events_file.flush()
@@ -1100,6 +1160,7 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
             if expected_session_id is None and not record.get("session_id"):
                 record["session_id"] = session_id     # adopt the first id early for a new run
                 fields["session_id"] = session_id
+            publish_active(session_id)
         fields["current_event"] = summarize_event(event)
         tool = summarize_tool(event)
         if tool:
@@ -1126,10 +1187,13 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         store.update(heartbeat_at=utc_now(), elapsed_seconds=round(elapsed, 1),
                      silent_seconds=round(silent or 0.0, 1))
 
+    if expected_session_id:
+        publish_active(expected_session_id)
+
     effective_backend = backend
     run_env = None
     if backend.get("kind") == "service":
-        managed = ensure_managed_service(prefix, Path(args.state_dir).resolve(), str(workspace))
+        managed = ensure_managed_service(prefix, state_root, str(workspace))
         if managed:
             effective_backend = {"kind": "server", "server": managed["url"]}
             run_env = service_env(None, managed.get("password"))
@@ -1146,14 +1210,21 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         command += ["--title", TITLE_PREFIX + args.task]
     command.append(prompt)
     runner = StreamRunner(command, str(workspace), args.timeout, on_start, on_stdout, on_stderr,
-                          on_tick, stall_timeout=args.stall_timeout, env=run_env)
+                          on_tick, stall_timeout=args.stall_timeout, env=run_env,
+                          should_abort=check_takeover)
     try:
         exit_code, termination = runner.run()
     finally:
+        if active_marker_holder[0] is not None:
+            active_marker_holder[0].unlink(missing_ok=True)
         events_file.flush()
         stderr_file.flush()
         events_file.close()
         stderr_file.close()
+
+    if takeover_holder[0] is not None and takeover_holder[0].exists():
+        termination = "human_takeover"
+        takeover_holder[0].unlink(missing_ok=True)
 
     observed = stats["sessions"]
     store.update(exit_code=exit_code,
@@ -1162,6 +1233,13 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
                  observed_session_id=stats["first_session"],
                  termination=termination,
                  silent_seconds=round(runner.silent_seconds, 1))
+
+    if termination == "human_takeover":
+        finalize(store, "human_takeover",
+                 error="Human took over the session in the TUI window",
+                 exit_code=exit_code, needs_review=True,
+                 server_session_may_be_running=False)
+        return 0
 
     if termination == "timeout":
         return _report(store, f"timeout: exceeded explicit --timeout {args.timeout:g}s",

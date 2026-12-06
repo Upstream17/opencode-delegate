@@ -272,5 +272,104 @@ class ManagedServiceLifecycleTest(unittest.TestCase):
                     runtime.call_tool("oc_service", {"action": "stop"})
 
 
+class HumanTakeoverAndPortabilityTest(unittest.TestCase):
+    """Test mid-run human takeover signaling and portable OpenCode path discovery."""
+
+    def test_human_takeover_aborts_runner_and_cleans_markers(self):
+        import argparse
+        import json
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            ws = root / "ws"
+            state_dir.mkdir()
+            ws.mkdir()
+
+            sid = "ses_TakeoverTest123456"
+            bdir = delegate.bridge_dir(state_dir, ws)
+            marker = bdir / f"delegation-{sid}.json"
+            takeover = bdir / f"takeover-{sid}.json"
+
+            # Fake worker that ignores extra CLI args and sleeps until killed.
+            fake_worker = root / "fake_worker.py"
+            fake_worker.write_text(
+                "import sys, time\n"
+                "print('{\"type\":\"step_start\",\"sessionID\":\"ses_TakeoverTest123456\"}', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+
+            record = {
+                "task": "takeover-unit",
+                "turn": 1,
+                "status": "running",
+                "session_id": sid,
+                "model": "test/model",
+                "workspace": str(ws),
+            }
+            store = delegate.StateStore(state_dir / "takeover-unit.json", record)
+            args = argparse.Namespace(
+                action="run",
+                task="takeover-unit",
+                state_dir=str(state_dir),
+                timeout=30.0,
+                stall_timeout=30.0,
+                model="test/model",
+                agent=None,
+                attach=[],
+                variant=None,
+                opencode=None,
+            )
+
+            observed_marker = {}
+
+            def trigger_takeover():
+                for _ in range(80):
+                    if marker.exists():
+                        observed_marker.update(json.loads(marker.read_text(encoding="utf-8")))
+                        takeover.write_text(json.dumps({"session_id": sid, "requested_at": 1}), encoding="utf-8")
+                        return
+                    time.sleep(0.05)
+
+            t = threading.Thread(target=trigger_takeover, daemon=True)
+            t.start()
+            rc = delegate.execute_turn(
+                record, store, args, ws,
+                {"kind": "server", "server": "http://127.0.0.1:4910"},
+                [sys.executable, str(fake_worker)],
+                "test prompt",
+            )
+            t.join(timeout=5)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(observed_marker.get("session_id"), sid)
+            self.assertTrue(observed_marker.get("active"))
+            self.assertFalse(marker.exists())
+            self.assertFalse(takeover.exists())
+            final = json.loads((state_dir / "takeover-unit.json").read_text(encoding="utf-8"))
+            self.assertEqual(final["status"], "human_takeover")
+            self.assertTrue(final["needs_review"])
+            self.assertFalse(final["server_session_may_be_running"])
+
+    def test_xdg_service_paths_and_home_opencode_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "cfg"
+            st = root / "st"
+            exe_name = "opencode.exe" if os.name == "nt" else "opencode"
+            home_bin = root / ".opencode" / "bin" / exe_name
+            home_bin.parent.mkdir(parents=True)
+            home_bin.write_text("", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(st), "APPDATA": str(root / "empty")}):
+                self.assertEqual(delegate._opencode_config_service_path(), cfg / "opencode" / "service.json")
+                self.assertEqual(delegate._opencode_state_service_path(), st / "opencode" / "service.json")
+                with mock.patch("shutil.which", return_value=None), mock.patch("pathlib.Path.home", return_value=root):
+                    self.assertEqual(delegate.command_prefix(None), [str(home_bin)])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

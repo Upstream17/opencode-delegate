@@ -268,8 +268,11 @@ args = ['C:\Path\To\opencode-delegate\mcp_server.py']
 Do NOT call `oc_service` (`stop`) or `oc_unwatch` automatically after a task finishes: leave the TUI
 window connected so the user can inspect output or continue interacting in it. When OpenCode has
 `service.disabled=true`, the helper automatically starts the shared service on dispatch and
-automatically stops it once all tasks finish and the user closes the TUI window. Only call
-`oc_service` (`stop`) or `oc_unwatch` when the user explicitly asks to shut them down. `mcp_probe.py`
+automatically stops it once all tasks finish and the user closes the TUI window. While a task is
+running in a managed TUI window, the injected bridge displays a flowing border and a `[ TAKE OVER Alt+T ]`
+control; if `oc_status`/`oc_wait` returns `state: "human_takeover"`, the user intentionally took over
+the session—do not auto-retry or call `oc_recover` until the user explicitly asks to hand control back.
+Only call `oc_service` (`stop`) or `oc_unwatch` when the user explicitly asks to shut them down. `mcp_probe.py`
 (beside this skill) drives the server by hand and times each response - the fastest way to tell a
 broken server from a broken client:
 

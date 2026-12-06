@@ -175,7 +175,7 @@ def file_lock(path, timeout=10):
 
 
 def workspace_key(workspace):
-    return hashlib.sha256(os.path.normcase(str(Path(workspace).resolve())).encode('utf-8')).hexdigest()[:24]
+    return delegate.workspace_key(workspace)
 
 
 def process_identity(pid):
