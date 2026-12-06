@@ -206,13 +206,58 @@ class TitlePrefixTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_") and not k.startswith("AGY_") and k != "OC_DELEGATE_LABEL"}
         env["ANTIGRAVITY_AGENT"] = "1"
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(delegate.resolve_title_prefix(), "antigravity:")
+            self.assertEqual(delegate.resolve_title_prefix(), "agy:")
 
     def test_codex_env_detection(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_") and not k.startswith("AGY_") and k != "OC_DELEGATE_LABEL"}
         env["CODEX_HOME"] = "/tmp/codex"
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(delegate.resolve_title_prefix(), "codex-delegate:")
+
+
+class ManagedServiceLifecycleTest(unittest.TestCase):
+    """Test automatic on-demand service start and zero-activity stop under disabled=true."""
+
+    def test_ensure_and_stop_only_when_zero_live_activity(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            watch_dir = state_dir / "watch"
+            watch_dir.mkdir()
+            live_pid = os.getpid()
+            dead_pid = 99999999
+            live_info = {"url": "http://127.0.0.1:4910", "password": "secret", "pid": live_pid}
+            calls = []
+
+            def fake_run_blocking(cmd, cwd, timeout, env=None):
+                calls.append(cmd)
+                return 0, "", "", False
+
+            with mock.patch.object(delegate, "service_disabled", return_value=True), \
+                 mock.patch.object(delegate, "read_live_service", side_effect=[None, live_info, live_info, live_info]), \
+                 mock.patch.object(delegate, "run_blocking", side_effect=fake_run_blocking):
+                # 1. Auto-starts service and writes marker without password
+                got = delegate.ensure_managed_service(["opencode.exe"], state_dir, tmp)
+                self.assertEqual(got, live_info)
+                self.assertEqual(calls, [["opencode.exe", "service", "start"]])
+                marker = json.loads(delegate.managed_service_marker(state_dir).read_text(encoding="utf-8"))
+                self.assertEqual(marker["url"], "http://127.0.0.1:4910")
+                self.assertNotIn("password", marker)
+
+                # 2. Live viewer blocks auto-stop
+                (watch_dir / "w.json").write_text(json.dumps({"pid": live_pid}), encoding="utf-8")
+                self.assertFalse(delegate.maybe_stop_managed_service(["opencode.exe"], state_dir))
+                self.assertEqual(len(calls), 1)
+
+                # 3. Dead stale task + dead viewer allows auto-stop
+                (watch_dir / "w.json").write_text(json.dumps({"pid": dead_pid}), encoding="utf-8")
+                (state_dir / "stale.json").write_text(
+                    json.dumps({"task": "stale", "status": "running", "wrapper_pid": dead_pid, "child_pid": dead_pid}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(delegate.maybe_stop_managed_service(["opencode.exe"], state_dir))
+                self.assertEqual(calls[-1], ["opencode.exe", "service", "stop"])
+                self.assertFalse(delegate.managed_service_marker(state_dir).exists())
 
 
 if __name__ == "__main__":

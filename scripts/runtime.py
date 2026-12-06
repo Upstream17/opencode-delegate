@@ -108,9 +108,16 @@ def resolve_model(requested, workspace):
     return None, None
 
 
-def reap_later(proc):
+def reap_later(proc, on_exit=None):
     # Keep the Popen handle until the detached child exits; never terminate it on MCP shutdown.
-    threading.Thread(target=proc.wait, daemon=True, name='delegate-reaper').start()
+    def _wait():
+        proc.wait()
+        if on_exit is not None:
+            try:
+                on_exit()
+            except Exception:
+                pass
+    threading.Thread(target=_wait, daemon=True, name='delegate-reaper').start()
     return proc
 
 
@@ -265,10 +272,20 @@ def watch(task, force=False):
     if not session_id or state.get('observed_session_id') != session_id:
         raise RuntimeError('Session has not been observed in worker output yet; use oc_watch after activity starts')
     path, bridge = viewer_files(workspace)
+    prefix = delegate.command_prefix(os.environ.get('OC_DELEGATE_OPENCODE'))
+    backend = state.get('backend') or {}
+    managed_service = None
+    explicit_server = None
+    if backend.get('kind') == 'server' and backend.get('server'):
+        explicit_server = backend['server']
+    elif backend.get('kind', 'service') == 'service':
+        managed_service = delegate.ensure_managed_service(prefix, STATE_ROOT, workspace)
+        if managed_service:
+            explicit_server = managed_service['url']
     with file_lock(STATE_ROOT / 'locks' / ('viewer-' + workspace_key(workspace) + '.lock')):
         record = read_json(path) if path.exists() else {}
         if record and owned_viewer(record):
-            if force:
+            if force or (explicit_server and record.get('server_url') != explicit_server):
                 close_viewer(record)
             else:
                 reply = switch_tab(record, bridge, session_id)
@@ -290,6 +307,8 @@ def watch(task, force=False):
         path.parent.mkdir(parents=True, exist_ok=True)
         token = secrets.token_hex(24)
         env = child_env()
+        if managed_service and managed_service.get('password'):
+            env = delegate.service_env(env, managed_service['password'])
         config = json.loads(env.get('OPENCODE_CLI_CONFIG_CONTENT') or '{}')
         plugins = list(config.get('plugins') or [])
         plugin = (SKILL_DIR / 'bridge').as_uri()
@@ -298,14 +317,17 @@ def watch(task, force=False):
         config.update(plugins=plugins, tabs={**(config.get('tabs') or {}), 'mode': 'on'})
         env.update(OPENCODE_CLI_CONFIG_CONTENT=json.dumps(config), OC_DELEGATE_BRIDGE=str(bridge),
                    OC_DELEGATE_BRIDGE_TOKEN=token, OC_DELEGATE_BRIDGE_WORKSPACE=workspace)
-        args = [*delegate.command_prefix(os.environ.get('OC_DELEGATE_OPENCODE')), '--session', session_id, workspace]
+        extra = ['--server', explicit_server] if explicit_server else []
+        args = [*prefix, *extra, '--session', session_id, workspace]
+        on_exit = (lambda: delegate.maybe_stop_managed_service(prefix, STATE_ROOT)) if managed_service else None
         proc = reap_later(subprocess.Popen(args, cwd=workspace, env=env, close_fds=True,
-                                creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)))
+                                creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)), on_exit=on_exit)
         identity = process_identity(proc.pid)
         if not identity:
             raise RuntimeError('TUI exited before its identity could be recorded')
         record = {'task': task, 'pid': proc.pid, 'workspace': workspace, 'session_id': session_id,
-                  'identity': identity, 'token': token, 'opened_at': delegate.utc_now()}
+                  'identity': identity, 'token': token, 'opened_at': delegate.utc_now(),
+                  'server_url': explicit_server}
         try:
             delegate.write_json(path, record)
         except Exception:
@@ -327,6 +349,8 @@ def unwatch(task):
         elif delegate.pid_alive(record.get('pid')):
             raise RuntimeError('Viewer identity changed; registry preserved')
         path.unlink()
+        prefix = delegate.command_prefix(os.environ.get('OC_DELEGATE_OPENCODE'))
+        delegate.maybe_stop_managed_service(prefix, STATE_ROOT)
         return {'action': 'closed', 'pid': record['pid']}
 
 
@@ -489,9 +513,17 @@ def wait(task, after_revision=None, timeout=30):
         time.sleep(.2)
 
 
-def cli(args, timeout=60):
-    proc = subprocess.run([*delegate.command_prefix(os.environ.get('OC_DELEGATE_OPENCODE')), *args], capture_output=True, encoding='utf-8',
-                          errors='replace', timeout=timeout, creationflags=NO_WINDOW, env=child_env())
+def cli(args, timeout=60, *, use_live_service=False):
+    prefix = delegate.command_prefix(os.environ.get('OC_DELEGATE_OPENCODE'))
+    env = child_env()
+    extra = []
+    if use_live_service and delegate.is_real_opencode_prefix(prefix) and delegate.service_disabled():
+        live = delegate.read_live_service()
+        if live:
+            extra = ['--server', live['url']]
+            env = delegate.service_env(env, live.get('password'))
+    proc = subprocess.run([*prefix, *args, *extra], capture_output=True, encoding='utf-8',
+                          errors='replace', timeout=timeout, creationflags=NO_WINDOW, env=env)
     if proc.returncode:
         raise RuntimeError(f'OpenCode exited {proc.returncode}: {(proc.stderr or proc.stdout)[:1000]}')
     return {'exit_code': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr[:1000]}
@@ -544,18 +576,23 @@ def call_tool(name, args):
                     tail.append(line.rstrip('\n')[:8000])
             text = '\n'.join(tail)
             return {'path': str(path), 'total_lines': count, 'tail': text[-32000:], 'truncated': len(text) > 32000}
-        result = cli(['session', 'export', args['session_id']], 120)
+        result = cli(['session', 'export', args['session_id']], 120, use_live_service=True)
         output = result.pop('stdout')
         return {**result, 'export': output[:32000], 'truncated': len(output) > 32000}
     if name == 'oc_sessions':
-        result = cli(['session', 'list'])
+        result = cli(['session', 'list'], use_live_service=True)
         return {**result, 'stdout': result['stdout'][:16000]}
     if name == 'oc_service':
         action = args.get('action', 'status')
         if action == 'stop':
             for path in STATE_ROOT.glob('*.json'):
+                if path.name == 'service-managed.json':
+                    continue
                 state = read_json(path)
-                if state.get('status') == 'running' and (state.get('backend') or {}).get('kind') == 'service':
+                if (state.get('status') == 'running'
+                        and (state.get('backend') or {}).get('kind') == 'service'
+                        and (delegate.pid_alive(state.get('wrapper_pid'))
+                             or delegate.pid_alive(state.get('child_pid')))):
                     raise RuntimeError('Shared service has a running delegated task; refusing to stop it')
         return cli(['service', action])
     raise ValueError('Unknown tool: ' + name)

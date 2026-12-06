@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 RECOMMENDED_MODEL = "opencode-go/deepseek-v4.1-flash"
 # Stable, greppable session label. Any session — including a later worker looking for context —
 # can map a task name to its OpenCode session with `session list | grep <prefix><task>`.
-# Dynamically resolves host: Antigravity -> "antigravity:", Codex -> "codex-delegate:",
+# Dynamically resolves host: Antigravity -> "agy:", Codex -> "codex-delegate:",
 # or overridden explicitly via OC_DELEGATE_LABEL.
 def resolve_title_prefix() -> str:
     override = os.environ.get("OC_DELEGATE_LABEL")
@@ -39,7 +39,7 @@ def resolve_title_prefix() -> str:
         return override
     for k in os.environ:
         if k.startswith("ANTIGRAVITY_") or k.startswith("AGY_"):
-            return "antigravity:"
+            return "agy:"
         if k.startswith("CODEX_"):
             return "codex-delegate:"
     try:
@@ -52,7 +52,7 @@ def resolve_title_prefix() -> str:
             name = (curr.name() or "").lower()
             exe = (curr.exe() or "").lower()
             if "antigravity" in name or "antigravity" in exe or "language_server" in name:
-                return "antigravity:"
+                return "agy:"
             if "codex" in name or "codex" in exe:
                 return "codex-delegate:"
     except Exception:
@@ -246,6 +246,155 @@ def backend_from_args(args: argparse.Namespace) -> dict:
     if args.server:
         return {"kind": "server", "server": validate_server(args.server)}
     return {"kind": "service", "server": None}
+
+
+def _opencode_config_service_path() -> Path:
+    return Path.home() / ".config" / "opencode" / "service.json"
+
+
+def _opencode_state_service_path() -> Path:
+    return Path.home() / ".local" / "state" / "opencode" / "service.json"
+
+
+def is_real_opencode_prefix(prefix: list) -> bool:
+    """True when prefix invokes the real OpenCode binary rather than a Python test double."""
+    if not prefix:
+        return False
+    first = Path(str(prefix[0])).name.lower()
+    return first in ("opencode", "opencode.exe")
+
+
+def service_disabled() -> bool:
+    """True when OpenCode's user config explicitly disables the shared background service."""
+    try:
+        data = json.loads(_opencode_config_service_path().read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("disabled") is True
+    except (OSError, ValueError):
+        return False
+
+
+def read_live_service() -> Optional[dict]:
+    """Return {url, password, pid} when a live local OpenCode background service is recorded."""
+    try:
+        data = json.loads(_opencode_state_service_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    url = data.get("url")
+    if not isinstance(pid, int) or not pid_alive(pid) or not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        validated = validate_server(url.strip())
+    except ValueError:
+        return None
+    password = data.get("password") if isinstance(data.get("password"), str) and data.get("password") else None
+    return {"url": validated, "password": password, "pid": pid}
+
+
+def service_env(base_env: Optional[dict], password: Optional[str]) -> Optional[dict]:
+    """Attach the local service password via environment only (never argv or state files)."""
+    if not password:
+        return base_env
+    env = dict(os.environ if base_env is None else base_env)
+    env["OPENCODE_PASSWORD"] = password
+    env["OPENCODE_SERVER_PASSWORD"] = password
+    return env
+
+
+def managed_service_marker(state_dir: Path) -> Path:
+    return Path(state_dir) / "service-managed.json"
+
+
+def _acquire_service_lock(state_dir: Path, timeout: float = 10.0) -> tuple[Path, str]:
+    lock_path = Path(state_dir) / "locks" / "service-lifecycle.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return lock_path, write_lock(lock_path)
+        except FileExistsError:
+            info = read_lock(lock_path)
+            owner = info.get("pid") if info else None
+            if owner and not pid_alive(owner):
+                lock_path.unlink(missing_ok=True)
+                continue
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out waiting for opencode-delegate service lifecycle lock")
+            time.sleep(0.05)
+
+
+def ensure_managed_service(prefix: list, state_dir: Path, workspace: str) -> Optional[dict]:
+    """When service.disabled=true, start/adopt the local shared service on demand for delegation."""
+    if not is_real_opencode_prefix(prefix) or not service_disabled():
+        return None
+    lock_path, token = _acquire_service_lock(state_dir)
+    try:
+        info = read_live_service()
+        if info is None:
+            code, _, _, timed_out = run_blocking(prefix + ["service", "start"], workspace, 30)
+            if code != 0 or timed_out:
+                return None
+            deadline = time.monotonic() + 5.0
+            while info is None and time.monotonic() < deadline:
+                info = read_live_service()
+                if info is None:
+                    time.sleep(0.1)
+        if info is not None:
+            write_json(managed_service_marker(state_dir), {
+                "pid": info["pid"], "url": info["url"], "updated_at": utc_now(),
+            })
+        return info
+    finally:
+        release_lock(lock_path, token)
+
+
+def has_live_delegated_activity(state_dir: Path) -> bool:
+    """True if any delegated worker or managed TUI viewer is still alive."""
+    root = Path(state_dir)
+    for path in root.glob("*.json"):
+        if path.name == "service-managed.json":
+            continue
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict) or not state.get("task"):
+            continue
+        if state.get("status") == "running" and (
+            pid_alive(state.get("wrapper_pid")) or pid_alive(state.get("child_pid"))
+        ):
+            return True
+    watch_dir = root / "watch"
+    if watch_dir.is_dir():
+        for path in watch_dir.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and pid_alive(record.get("pid")):
+                return True
+    return False
+
+
+def maybe_stop_managed_service(prefix: list, state_dir: Path) -> bool:
+    """Auto-stop the on-demand shared service once zero workers and zero viewers remain alive."""
+    if not is_real_opencode_prefix(prefix) or not service_disabled():
+        return False
+    marker = managed_service_marker(state_dir)
+    if not marker.exists():
+        return False
+    lock_path, token = _acquire_service_lock(state_dir)
+    try:
+        if not marker.exists() or has_live_delegated_activity(state_dir):
+            return False
+        if read_live_service() is not None:
+            run_blocking(prefix + ["service", "stop"], str(state_dir), 20)
+        marker.unlink(missing_ok=True)
+        return True
+    finally:
+        release_lock(lock_path, token)
 
 
 def backend_flags(backend: Optional[dict]) -> list:
@@ -498,12 +647,14 @@ class StreamRunner:
                  on_stderr_line: Callable[[str], None],
                  on_tick: Callable[[float], None],
                  stall_timeout: float = DEFAULT_STALL_SECONDS,
-                 cpu_probe: Optional[Callable[[int], Optional[float]]] = None):
+                 cpu_probe: Optional[Callable[[int], Optional[float]]] = None,
+                 env: Optional[dict] = None):
         self.command = command
         self.cwd = cwd
         self.timeout = timeout
         self.stall_timeout = stall_timeout
         self.cpu_probe = cpu_probe or tree_cpu_seconds
+        self.env = env
         self.last_output_at = time.monotonic()
         self.silent_seconds = 0.0
         self._cpu_baseline: Optional[float] = None
@@ -568,7 +719,7 @@ class StreamRunner:
             self.command, cwd=self.cwd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             encoding="utf-8", errors="replace", bufsize=1, creationflags=NO_WINDOW,
-            start_new_session=os.name != 'nt')
+            start_new_session=os.name != 'nt', env=self.env)
         process._delegate_process_group = os.name != 'nt'
         self.child_pid = process.pid
         out_thread = threading.Thread(target=self._pump, args=(process.stdout, self.on_stdout_line), daemon=True)
@@ -676,12 +827,12 @@ def summarize_error(raw: object) -> dict:
     return {"name": type(raw).__name__, "code": None}
 
 
-def run_blocking(command: list, cwd: str, timeout: float) -> tuple:
+def run_blocking(command: list, cwd: str, timeout: float, env: Optional[dict] = None) -> tuple:
     """Run a short command to completion, returning (code, stdout, stderr, timed_out)."""
     if os.name != 'nt':
         with subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              encoding='utf-8', errors='replace', start_new_session=True) as process:
+                              encoding='utf-8', errors='replace', start_new_session=True, env=env) as process:
             process._delegate_process_group = True
             try:
                 output, error = process.communicate(timeout=timeout)
@@ -697,14 +848,14 @@ def run_blocking(command: list, cwd: str, timeout: float) -> tuple:
     try:
         result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
                                 capture_output=True, encoding="utf-8", errors="replace",
-                                timeout=timeout, creationflags=NO_WINDOW)
+                                timeout=timeout, creationflags=NO_WINDOW, env=env)
         return result.returncode, result.stdout, result.stderr, False
     except subprocess.TimeoutExpired as expired:
         return -1, expired.stdout or "", expired.stderr or "", True
 
 
 def verify_model(prefix: list, backend: dict, session_id: str, workspace: str,
-                 requested: Optional[str]) -> tuple:
+                 requested: Optional[str], env: Optional[dict] = None) -> tuple:
     """Verify the recorded route with a fresh export; returns (verification, verified_model).
 
     With a requested route this asserts the export matches it. Without one it adopts the single
@@ -721,7 +872,7 @@ def verify_model(prefix: list, backend: dict, session_id: str, workspace: str,
     failure = None
     attempts = 0
     for attempts in range(1, MODEL_EXPORT_ATTEMPTS + 1):
-        code, output, error, timed_out = run_blocking(command, workspace, 60)
+        code, output, error, timed_out = run_blocking(command, workspace, 60, env=env)
         if timed_out:
             failure = ("error", "export timed out")
             break
@@ -975,7 +1126,15 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         store.update(heartbeat_at=utc_now(), elapsed_seconds=round(elapsed, 1),
                      silent_seconds=round(silent or 0.0, 1))
 
-    command = prefix + ["run"] + backend_flags(backend) + ["--format", "json"]
+    effective_backend = backend
+    run_env = None
+    if backend.get("kind") == "service":
+        managed = ensure_managed_service(prefix, Path(args.state_dir).resolve(), str(workspace))
+        if managed:
+            effective_backend = {"kind": "server", "server": managed["url"]}
+            run_env = service_env(None, managed.get("password"))
+
+    command = prefix + ["run"] + backend_flags(effective_backend) + ["--format", "json"]
     if args.model:
         command += ["--model", args.model]
     if expected_session_id:
@@ -987,7 +1146,7 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         command += ["--title", TITLE_PREFIX + args.task]
     command.append(prompt)
     runner = StreamRunner(command, str(workspace), args.timeout, on_start, on_stdout, on_stderr,
-                          on_tick, stall_timeout=args.stall_timeout)
+                          on_tick, stall_timeout=args.stall_timeout, env=run_env)
     try:
         exit_code, termination = runner.run()
     finally:
@@ -1033,7 +1192,8 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
                        observed_session_id=sorted(observed)[:3])
     if not stats["last_text"]:
         return _report(store, "worker produced no final text", exit_code, backend)
-    verification, verified_model = verify_model(prefix, backend, record["session_id"], str(workspace), args.model)
+    verification, verified_model = verify_model(
+        prefix, effective_backend, record["session_id"], str(workspace), args.model, env=run_env)
     if verification["status"] not in ("verified", "adopted"):
         return _report(store, f"model verification {verification['status']}", exit_code, backend,
                        verification=verification)
@@ -1152,6 +1312,11 @@ def run_task(args: argparse.Namespace) -> int:
         return code
     finally:
         release_lock(lock_path, token)
+        if sync_backend.get("kind") == "service":
+            try:
+                maybe_stop_managed_service(prefix, state_dir)
+            except Exception:
+                pass
 
 
 def status_snapshot(args: argparse.Namespace) -> dict:
