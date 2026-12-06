@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
+import shutil
 import string
 import subprocess
 import sys
@@ -44,8 +46,182 @@ STATE_ROOT = _default_state_root()
 # then the default model in OpenCode's own configuration, then none at all (OpenCode picks and the
 # verification adopts the route it actually used).
 DEFAULT_MODEL = os.environ.get('OC_DELEGATE_MODEL') or None
-VIEWER_SUPPORTED = sys.platform == 'win32'
-WATCH_DEFAULT = VIEWER_SUPPORTED and os.environ.get('OC_DELEGATE_WATCH', '1').lower() not in ('0', 'false', 'no')
+def detect_terminal_launcher(platform=None, env=None, which=None):
+    """Detect an interactive terminal launcher for the TUI viewer, or None if unavailable.
+
+    Windows uses native CREATE_NEW_CONSOLE. macOS and Linux look for an explicit
+    OC_DELEGATE_TERMINAL override first, then modern direct-spawn terminals that inherit
+    environment variables cleanly, falling back to OS-native terminals.
+    """
+    plat = sys.platform if platform is None else platform
+    environ = os.environ if env is None else env
+    find = shutil.which if which is None else which
+    if plat == 'win32':
+        return {'kind': 'windows_console', 'executable': None}
+
+    override = (environ.get('OC_DELEGATE_TERMINAL') or '').strip()
+    if plat == 'darwin':
+        if override:
+            low = override.lower()
+            if low in ('terminal', 'terminal.app'):
+                osa = find('osascript')
+                return {'kind': 'macos_terminal', 'executable': osa} if osa else None
+            if low in ('iterm', 'iterm2', 'iterm.app'):
+                osa = find('osascript')
+                return {'kind': 'macos_iterm2', 'executable': osa} if osa else None
+            exe = find(override)
+            if exe:
+                kind = Path(exe).name.lower().replace('-', '_')
+                return {'kind': kind if kind in ('wezterm', 'kitty', 'alacritty', 'ghostty') else 'generic',
+                        'executable': exe}
+            return None
+        for name in ('wezterm', 'kitty', 'alacritty', 'ghostty'):
+            exe = find(name)
+            if exe:
+                return {'kind': name, 'executable': exe}
+        osa = find('osascript')
+        if osa:
+            if Path('/Applications/iTerm.app').exists():
+                return {'kind': 'macos_iterm2', 'executable': osa}
+            return {'kind': 'macos_terminal', 'executable': osa}
+        return None
+
+    if plat.startswith('linux'):
+        if not (environ.get('DISPLAY') or environ.get('WAYLAND_DISPLAY')):
+            return None
+        candidates = [override] if override else [
+            'kitty', 'wezterm', 'alacritty', 'ghostty', 'gnome-terminal',
+            'konsole', 'xfce4-terminal', 'foot', 'x-terminal-emulator', 'xterm',
+        ]
+        known = {
+            'kitty': 'kitty', 'wezterm': 'wezterm', 'alacritty': 'alacritty', 'ghostty': 'ghostty',
+            'gnome-terminal': 'gnome_terminal', 'konsole': 'konsole',
+            'xfce4-terminal': 'xfce4_terminal', 'foot': 'foot',
+            'x-terminal-emulator': 'x_terminal_emulator', 'xterm': 'xterm',
+        }
+        for name in candidates:
+            if not name:
+                continue
+            exe = find(name)
+            if exe:
+                base = Path(exe).name.lower()
+                return {'kind': known.get(base, 'generic'), 'executable': exe}
+        return None
+
+    return None
+
+
+def _write_posix_launch_script(bridge, token, workspace, opencode_args, env):
+    """Write a 0700 self-deleting launcher script so secrets stay out of AppleScript/argv."""
+    script_path = Path(bridge) / f'launch-{token[:12]}.sh'
+    exported_keys = (
+        'OPENCODE_CLI_CONFIG_CONTENT', 'OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD',
+        'OC_DELEGATE_BRIDGE', 'OC_DELEGATE_BRIDGE_TOKEN', 'OC_DELEGATE_BRIDGE_WORKSPACE',
+    )
+    lines = ['#!/bin/sh', 'rm -f -- "$0"']
+    for key in exported_keys:
+        val = env.get(key)
+        if val is not None:
+            lines.append(f'export {key}={shlex.quote(str(val))}')
+    lines.append(f'cd {shlex.quote(str(workspace))} || exit 1')
+    lines.append('exec ' + ' '.join(shlex.quote(str(a)) for a in opencode_args))
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    try:
+        os.chmod(script_path, 0o700)
+    except OSError:
+        pass
+    return script_path
+
+
+def build_terminal_command(launcher, opencode_args, workspace, env, bridge, token):
+    """Build the OS terminal invocation for a detected launcher.
+
+    Returns (command_list, helper_script_path_or_None). Direct-spawn terminals inherit `env`
+    natively; AppleScript terminals run a 0700 self-deleting script to keep secrets off argv.
+    """
+    kind = launcher['kind']
+    exe = launcher.get('executable')
+    ws = str(workspace)
+    args = [str(a) for a in opencode_args]
+    if kind == 'windows_console':
+        return args, None
+    if kind == 'wezterm':
+        return [exe, 'start', '--cwd', ws, '--', *args], None
+    if kind == 'kitty':
+        return [exe, '--directory', ws, *args], None
+    if kind == 'alacritty':
+        return [exe, '--working-directory', ws, '-e', *args], None
+    if kind == 'ghostty':
+        return [exe, f'--working-directory={ws}', '-e', *args], None
+    if kind == 'gnome_terminal':
+        return [exe, f'--working-directory={ws}', '--', *args], None
+    if kind == 'konsole':
+        return [exe, '--workdir', ws, '-e', *args], None
+    if kind == 'xfce4_terminal':
+        cmd_str = ' '.join(shlex.quote(a) for a in args)
+        return [exe, f'--working-directory={ws}', '-e', cmd_str], None
+    if kind == 'foot':
+        return [exe, '-D', ws, *args], None
+    if kind in ('xterm', 'x_terminal_emulator', 'generic'):
+        return [exe, '-e', *args], None
+    if kind in ('macos_terminal', 'macos_iterm2'):
+        script = _write_posix_launch_script(bridge, token, ws, args, env)
+        quoted = shlex.quote(str(script)).replace('\\', '\\\\').replace('"', '\\"')
+        if kind == 'macos_iterm2':
+            apple = (
+                'tell application "iTerm"\n'
+                '  activate\n'
+                f'  create window with default profile command "{quoted}"\n'
+                'end tell'
+            )
+        else:
+            apple = (
+                'tell application "Terminal"\n'
+                '  activate\n'
+                f'  do script "{quoted}"\n'
+                'end tell'
+            )
+        return [exe, '-e', apple], script
+    raise RuntimeError(f'Unsupported terminal launcher kind: {kind}')
+
+
+def wait_for_bridge_ready(bridge, token, timeout=15):
+    """Wait for the injected TUI plugin to report its real PID in ready.json."""
+    ready_path = Path(bridge) / 'ready.json'
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            ready = read_json(ready_path)
+            pid = ready.get('pid')
+            if ready.get('token') == token and isinstance(pid, int) and pid > 0 and delegate.pid_alive(pid):
+                return pid
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            pass
+        time.sleep(.1)
+    raise RuntimeError('TUI window did not report readiness in bridge/ready.json')
+
+
+def watch_pid_exit(pid, identity, on_exit):
+    """Watch an external viewer PID (macOS/Linux terminal child) and invoke on_exit when it ends."""
+    if on_exit is None:
+        return
+    def _poll():
+        while process_identity(pid) == identity:
+            time.sleep(.5)
+        try:
+            on_exit()
+        except Exception:
+            pass
+    threading.Thread(target=_poll, daemon=True, name='delegate-viewer-watch').start()
+
+
+VIEWER_SUPPORTED = detect_terminal_launcher() is not None
+WATCH_DEFAULT = (
+    VIEWER_SUPPORTED
+    and os.environ.get('OC_DELEGATE_WATCH', '1' if sys.platform == 'win32' else '0').lower()
+    not in ('0', 'false', 'no')
+)
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 def _model_from_config_sources(sources):
@@ -183,6 +359,21 @@ def process_identity(pid):
     if not delegate.pid_alive(pid):
         return None
     if os.name != 'nt':
+        if sys.platform == 'darwin':
+            try:
+                completed = subprocess.run(
+                    ['ps', '-p', str(pid), '-o', 'lstart=,comm='],
+                    capture_output=True, encoding='utf-8', errors='replace', timeout=5,
+                )
+                line = (completed.stdout or '').strip()
+                if completed.returncode != 0 or not line:
+                    return None
+                parts = line.split()
+                if len(parts) < 6:
+                    return None
+                return {'pid': pid, 'created': ' '.join(parts[:5]), 'image': ' '.join(parts[5:])}
+            except (OSError, subprocess.SubprocessError):
+                return None
         try:
             return {'pid': pid, 'created': Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19],
                     'image': os.readlink(f'/proc/{pid}/exe')}
@@ -263,9 +454,35 @@ def switch_tab(record, bridge, session_id, timeout=8):
     raise RuntimeError('No TUI tab acknowledgement; existing window was preserved')
 
 
+def launch_viewer(opencode_args, workspace, env, bridge, token, on_exit=None, launcher=None):
+    """Spawn a managed TUI viewer window and return (viewer_pid, identity)."""
+    chosen = launcher or detect_terminal_launcher()
+    if not chosen:
+        raise RuntimeError('TUI viewer is not available on this platform/environment; use oc_status/oc_wait/oc_result')
+    cmd, _script = build_terminal_command(chosen, opencode_args, workspace, env, bridge, token)
+    if chosen['kind'] == 'windows_console':
+        proc = reap_later(subprocess.Popen(cmd, cwd=workspace, env=env, close_fds=True,
+                                creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)), on_exit=on_exit)
+        identity = process_identity(proc.pid)
+        if not identity:
+            raise RuntimeError('TUI exited before its identity could be recorded')
+        return proc.pid, identity
+    reap_later(subprocess.Popen(cmd, cwd=workspace, env=env, close_fds=True, start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    viewer_pid = wait_for_bridge_ready(bridge, token, timeout=15)
+    identity = process_identity(viewer_pid)
+    if not identity:
+        raise RuntimeError('TUI exited before its identity could be recorded')
+    watch_pid_exit(viewer_pid, identity, on_exit)
+    return viewer_pid, identity
+
+
 def watch(task, force=False):
     if not VIEWER_SUPPORTED:
-        raise RuntimeError('TUI viewer is supported only on Windows; use oc_status/oc_wait/oc_result on this platform')
+        raise RuntimeError(
+            'TUI viewer is not available on this platform/environment (no supported terminal launcher); '
+            'use oc_status/oc_wait/oc_result'
+        )
     state = read_state(task)
     workspace = state['workspace']
     session_id = state.get('session_id')
@@ -320,12 +537,8 @@ def watch(task, force=False):
         extra = ['--server', explicit_server] if explicit_server else []
         args = [*prefix, *extra, '--session', session_id, workspace]
         on_exit = (lambda: delegate.maybe_stop_managed_service(prefix, STATE_ROOT)) if managed_service else None
-        proc = reap_later(subprocess.Popen(args, cwd=workspace, env=env, close_fds=True,
-                                creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)), on_exit=on_exit)
-        identity = process_identity(proc.pid)
-        if not identity:
-            raise RuntimeError('TUI exited before its identity could be recorded')
-        record = {'task': task, 'pid': proc.pid, 'workspace': workspace, 'session_id': session_id,
+        viewer_pid, identity = launch_viewer(args, workspace, env, bridge, token, on_exit=on_exit)
+        record = {'task': task, 'pid': viewer_pid, 'workspace': workspace, 'session_id': session_id,
                   'identity': identity, 'token': token, 'opened_at': delegate.utc_now(),
                   'server_url': explicit_server}
         try:

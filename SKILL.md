@@ -100,8 +100,12 @@ if that is unset too does OpenCode choose), `OC_DELEGATE_WATCH`,
 
 ## Watching the worker
 
-- The viewer is supported only on Windows. Other platforms default to headless dispatch; explicit
-  `oc_watch` fails before spawning a process. macOS/Linux core execution is experimental.
+- The viewer defaults to on on Windows (`CREATE_NEW_CONSOLE`) and also supports macOS (WezTerm,
+  Kitty, Alacritty, Ghostty, iTerm2, Terminal.app) and Linux desktops (`DISPLAY`/`WAYLAND_DISPLAY`
+  with Kitty, WezTerm, Alacritty, Ghostty, GNOME Terminal, Konsole, XFCE Terminal, Foot, or xterm;
+  set `OC_DELEGATE_TERMINAL` to override). macOS/Linux default to headless dispatch unless `watch=true`
+  or `OC_DELEGATE_WATCH=1`; headless environments without a GUI terminal fail `oc_watch` cleanly
+  before spawning a process. macOS/Linux viewer launching is experimental.
 - **One persistent TUI process per workspace.** First use opens it; later tasks select/open their
   tabs in that same process. Normal calls never retire a live window or inject keyboard input.
   `force: true` explicitly recreates a managed viewer.
@@ -285,5 +289,6 @@ location from `__file__`, the state root defaults to `$CODEX_HOME/opencode-deleg
 to `~/.opencode-delegate/state` (`OC_DELEGATE_STATE` overrides), and the OpenCode executable is discovered
 at run time (`delegate.py --opencode` overrides). The one machine-specific piece is the registration block
 above, which must name an absolute interpreter and this skill's absolute `mcp_server.py`. `mcp_server.py`
-is a plain stdio MCP server, so Claude Code, Cursor, Cline, Continue and Zed can register it the same way;
-only the windowed viewer is Windows-only. See `README.md` for per-client registration snippets.
+is a plain stdio MCP server, so Claude Code, Cursor, Cline, Continue and Zed can register it the same way
+(macOS/Linux windowed viewer launching is experimental and requires a desktop terminal; set
+`OC_DELEGATE_TERMINAL` to override). See `README.md` for per-client registration snippets.

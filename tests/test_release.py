@@ -21,15 +21,18 @@ class ReleaseTest(unittest.TestCase):
         with mock.patch.object(runtime, 'VIEWER_SUPPORTED', False), \
              mock.patch.object(runtime, 'read_state') as read, \
              mock.patch.object(runtime.subprocess, 'Popen') as spawn:
-            with self.assertRaisesRegex(RuntimeError, 'only on Windows'):
+            with self.assertRaisesRegex(RuntimeError, 'not available on this platform'):
                 runtime.watch('nonexistent-task')
         read.assert_not_called()
         spawn.assert_not_called()
 
-    def test_posix_default_disables_viewer_even_with_env_opt_in(self):
+    def test_headless_posix_disables_viewer_even_with_env_opt_in(self):
         code = ('import sys; sys.path.insert(0,sys.argv[1]); import runtime; '
                 'assert runtime.WATCH_DEFAULT is (sys.platform == "win32")')
-        env = runtime.child_env() | {'OC_DELEGATE_WATCH': '1'}
+        env = {k: v for k, v in runtime.child_env().items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'OC_DELEGATE_TERMINAL')}
+        env['OC_DELEGATE_WATCH'] = '1'
+        if sys.platform == 'darwin':
+            env['OC_DELEGATE_TERMINAL'] = '__nonexistent_terminal_for_test__'
         proc = subprocess.run([sys.executable, '-B', '-c', code, str(ROOT / 'scripts')],
                               env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)

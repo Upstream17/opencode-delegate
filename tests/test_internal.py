@@ -371,5 +371,108 @@ class HumanTakeoverAndPortabilityTest(unittest.TestCase):
                     self.assertEqual(delegate.command_prefix(None), [str(home_bin)])
 
 
+class CrossPlatformViewerLauncherTest(unittest.TestCase):
+    """Test macOS/Linux/Windows terminal launcher detection, command building, and readiness handoff."""
+
+    def test_detect_terminal_launcher_across_platforms(self):
+        import runtime
+        # Windows
+        self.assertEqual(runtime.detect_terminal_launcher(platform="win32")["kind"], "windows_console")
+
+        # Linux headless (no DISPLAY / WAYLAND_DISPLAY) -> None
+        self.assertIsNone(runtime.detect_terminal_launcher(platform="linux", env={}, which=lambda x: f"/usr/bin/{x}"))
+
+        # Linux desktop picks first modern terminal, and honors OC_DELEGATE_TERMINAL override
+        got = runtime.detect_terminal_launcher(
+            platform="linux",
+            env={"WAYLAND_DISPLAY": "wayland-0"},
+            which=lambda x: f"/usr/bin/{x}" if x in ("gnome-terminal", "xterm") else None,
+        )
+        self.assertEqual(got, {"kind": "gnome_terminal", "executable": "/usr/bin/gnome-terminal"})
+
+        override = runtime.detect_terminal_launcher(
+            platform="linux",
+            env={"DISPLAY": ":0", "OC_DELEGATE_TERMINAL": "xterm"},
+            which=lambda x: f"/usr/bin/{x}" if x in ("kitty", "xterm") else None,
+        )
+        self.assertEqual(override, {"kind": "xterm", "executable": "/usr/bin/xterm"})
+
+        # macOS falls back to Terminal.app / iTerm2 via osascript, or prefers direct-spawn kitty/wezterm
+        mac_kitty = runtime.detect_terminal_launcher(
+            platform="darwin",
+            env={},
+            which=lambda x: "/opt/homebrew/bin/kitty" if x == "kitty" else None,
+        )
+        self.assertEqual(mac_kitty, {"kind": "kitty", "executable": "/opt/homebrew/bin/kitty"})
+
+        mac_term = runtime.detect_terminal_launcher(
+            platform="darwin",
+            env={"OC_DELEGATE_TERMINAL": "terminal"},
+            which=lambda x: "/usr/bin/osascript" if x == "osascript" else None,
+        )
+        self.assertEqual(mac_term, {"kind": "macos_terminal", "executable": "/usr/bin/osascript"})
+
+    def test_build_terminal_command_direct_and_applescript(self):
+        import runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "my workspace"
+            bridge = root / "bridge"
+            ws.mkdir()
+            bridge.mkdir()
+            env = {
+                "OPENCODE_PASSWORD": "super-secret-password",
+                "OPENCODE_CLI_CONFIG_CONTENT": '{"plugins":[]}',
+                "OC_DELEGATE_BRIDGE": str(bridge),
+                "OC_DELEGATE_BRIDGE_TOKEN": "tok1234567890abcdef",
+                "OC_DELEGATE_BRIDGE_WORKSPACE": str(ws),
+            }
+            opencode_args = ["/usr/local/bin/opencode", "--server", "http://127.0.0.1:4910", "--session", "ses_1", str(ws)]
+
+            # Direct-spawn Linux/macOS terminals never leak secrets on argv
+            cmd, script = runtime.build_terminal_command(
+                {"kind": "kitty", "executable": "/usr/bin/kitty"}, opencode_args, ws, env, bridge, "tok1234567890abcdef"
+            )
+            self.assertIsNone(script)
+            self.assertEqual(cmd[:3], ["/usr/bin/kitty", "--directory", str(ws)])
+            self.assertNotIn("super-secret-password", " ".join(cmd))
+
+            # macOS Terminal.app uses a self-deleting helper script so password stays out of AppleScript argv
+            cmd_mac, script_mac = runtime.build_terminal_command(
+                {"kind": "macos_terminal", "executable": "/usr/bin/osascript"},
+                opencode_args, ws, env, bridge, "tok1234567890abcdef",
+            )
+            self.assertIsNotNone(script_mac)
+            self.assertTrue(script_mac.is_file())
+            self.assertEqual(cmd_mac[0], "/usr/bin/osascript")
+            self.assertNotIn("super-secret-password", " ".join(cmd_mac))
+            script_text = script_mac.read_text(encoding="utf-8")
+            self.assertIn('rm -f -- "$0"', script_text)
+            self.assertIn("OPENCODE_PASSWORD=super-secret-password", script_text)
+            self.assertIn("exec /usr/local/bin/opencode", script_text)
+
+    def test_darwin_process_identity_and_bridge_ready_pid(self):
+        import json
+        import runtime
+        fake_ps = mock.Mock(returncode=0, stdout="Sun Dec  6 17:30:00 2026 /usr/local/bin/opencode\n")
+        with mock.patch.object(runtime.os, "name", "posix"), \
+             mock.patch.object(runtime.sys, "platform", "darwin"), \
+             mock.patch.object(delegate, "pid_alive", return_value=True), \
+             mock.patch.object(runtime.subprocess, "run", return_value=fake_ps):
+            ident = runtime.process_identity(4321)
+        self.assertEqual(ident, {
+            "pid": 4321,
+            "created": "Sun Dec 6 17:30:00 2026",
+            "image": "/usr/local/bin/opencode",
+        })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = Path(tmp)
+            (bridge / "ready.json").write_text(
+                json.dumps({"token": "tok-abc", "pid": os.getpid()}), encoding="utf-8"
+            )
+            self.assertEqual(runtime.wait_for_bridge_ready(bridge, "tok-abc", timeout=2), os.getpid())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
