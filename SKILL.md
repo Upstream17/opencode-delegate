@@ -265,9 +265,13 @@ args = ['C:\Path\To\opencode-delegate\mcp_server.py']
 | detached worker | ~150 MB |
 | MCP stdio shell (python) | ~20-50 MB, no port |
 
-Use `oc_service` (`stop` when idle, `start` before dispatch) and `oc_unwatch` rather than leaving windows
-around. `mcp_probe.py` (beside this skill) drives the server by hand and times each response - the fastest
-way to tell a broken server from a broken client:
+Do NOT call `oc_service` (`stop`) or `oc_unwatch` automatically after a task finishes: leave the TUI
+window connected so the user can inspect output or continue interacting in it. When OpenCode has
+`service.disabled=true`, the helper automatically starts the shared service on dispatch and
+automatically stops it once all tasks finish and the user closes the TUI window. Only call
+`oc_service` (`stop`) or `oc_unwatch` when the user explicitly asks to shut them down. `mcp_probe.py`
+(beside this skill) drives the server by hand and times each response - the fastest way to tell a
+broken server from a broken client:
 
 ```powershell
 python "<skill>/mcp_probe.py" 45 oc_service '{"action":"status"}'

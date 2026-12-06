@@ -259,6 +259,18 @@ class ManagedServiceLifecycleTest(unittest.TestCase):
                 self.assertEqual(calls[-1], ["opencode.exe", "service", "stop"])
                 self.assertFalse(delegate.managed_service_marker(state_dir).exists())
 
+    def test_oc_service_stop_refuses_when_viewer_window_is_open(self):
+        import json
+        import runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            watch_dir = state_dir / "watch"
+            watch_dir.mkdir()
+            (watch_dir / "w.json").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+            with mock.patch.object(runtime, "STATE_ROOT", state_dir):
+                with self.assertRaisesRegex(RuntimeError, "open TUI viewer window"):
+                    runtime.call_tool("oc_service", {"action": "stop"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

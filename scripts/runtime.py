@@ -594,5 +594,20 @@ def call_tool(name, args):
                         and (delegate.pid_alive(state.get('wrapper_pid'))
                              or delegate.pid_alive(state.get('child_pid')))):
                     raise RuntimeError('Shared service has a running delegated task; refusing to stop it')
+            watch_dir = STATE_ROOT / 'watch'
+            if watch_dir.is_dir():
+                for path in watch_dir.glob('*.json'):
+                    try:
+                        record = read_json(path)
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(record, dict) and delegate.pid_alive(record.get('pid')):
+                        raise RuntimeError(
+                            'Shared service has an open TUI viewer window; keep it running until '
+                            'the user closes the window (or explicitly requests oc_unwatch)'
+                        )
+            result = cli(['service', action])
+            delegate.managed_service_marker(STATE_ROOT).unlink(missing_ok=True)
+            return result
         return cli(['service', action])
     raise ValueError('Unknown tool: ' + name)
