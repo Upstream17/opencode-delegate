@@ -128,17 +128,16 @@ directory does not need to be writable. See environment variables below.
 ## Quick start
 
 ```
-oc_service {action: "status"}                                     # is the shared worker service up?
 oc_run     {task: "fix-flaky-test", workspace: "C:\\my\\proj",     # reserve a session, dispatch, open TUI
             prompt: "<objective, allowed changes, constraints, expected evidence>"}
-oc_status  {task: "fix-flaky-test"}  # read the returned revision string
-oc_wait    {task: "fix-flaky-test", after_revision: "<revision from oc_status>"}             # wake on real progress/completion
+oc_inspect {action: "status", task: "fix-flaky-test"}  # read the returned revision string
+oc_wait    {task: "fix-flaky-test", until: "terminal", timeout_seconds: 3600}  # block until terminal, or host-backgrounded
 oc_result  {task: "fix-flaky-test"}                                # final text + evidence paths
 oc_continue{task: "fix-flaky-test", prompt: "<rework>"}            # ONLY to rework an accepted task
 ```
 
 `accepted: true` means the worker validated and published a startup receipt — it is **not** completion.
-Read `oc_status` / `oc_result` and inspect the evidence yourself.
+Read `oc_inspect` action=status / `oc_result` and inspect the evidence yourself.
 
 ## Tools
 
@@ -147,14 +146,16 @@ Read `oc_status` / `oc_result` and inspect the evidence yourself.
 | `oc_run` | Start a new bounded task in a **new** session (id reserved up front); opens the TUI on it. |
 | `oc_continue` | Rework a completed task in the **same** session. |
 | `oc_recover` | Resume a turn that died, timed out or was interrupted, on the same session. |
-| `oc_wait` | Wait up to 30 s for meaningful revision changes or completion. |
-| `oc_status` | Read-only JSON: state, liveness, `current_event`, `last_tool`, verification, diagnostics. |
+| `oc_wait` | Omitting `until` chooses by intent: with `after_revision` it is a progress wait (`change`, default 30 s); without `after_revision` it is a completion wait (`terminal`, default 3600 s, max 86400 s) that ignores intermediate progress until the task leaves `running` (completed/needs_review/human_takeover) or times out. Set `until` explicitly to override. A host with background MCP tasks may run it in the background and wake the agent when done; otherwise it blocks. Keep the client MCP timeout above the requested wait. Use `oc_inspect action=status` for an immediate snapshot. |
 | `oc_result` | Final text plus evidence paths for a finished turn. |
-| `oc_sessions` | List OpenCode sessions known to the background service. |
-| `oc_tasks` | List delegated tasks newest-first with session ids and workspaces. |
-| `oc_read` | Tail a task's event stream, or export a session. |
+| `oc_inspect` | One read-only inspection tool selected by `action`: `status` (`task`), `tasks` (`offset`/`limit`), `sessions` (no arguments), `events` (`task`, `tail_lines`), `export` (`session_id`). Raw evidence may be untrusted. |
 | `oc_watch` / `oc_unwatch` | Open or focus / close the TUI window for a task's workspace. |
-| `oc_service` | `status` / `start` / `stop` the shared background service. |
+
+Viewer control stays separate on purpose: one managed TUI per workspace, each task as a tab.
+`oc_watch` reports the window `pid`, `workspace`, `session_id` and the bridge acknowledgement
+(`active_session` plus `tabs`) so the agent can locate that window without opening another one.
+Shared-service management is an operator action, not a model tool:
+`python scripts/oc_admin.py service status|start|stop` (same guard rails; do not stop it automatically).
 
 ## Choosing a model
 
@@ -246,11 +247,12 @@ these branches; a configured real OpenCode provider is still required for end-to
 ## Repository layout
 
 ```
-mcp_server.py          stdio MCP server (12 tools)
+mcp_server.py          stdio MCP server (8 tools)
 mcp_probe.py           drive the server by hand and time responses (debugging)
 SKILL.md               agent-facing operating instructions
 scripts/delegate.py    dispatch, streaming state, guards, recovery, status
 scripts/runtime.py     MCP orchestration + TUI viewer management
+scripts/oc_admin.py    operator CLI for the shared service (outside the model tool list)
 bridge/                OpenCode TUI plugin, injected into managed viewers
 references/            state schema, recovery rules, status fields
 tests/                 offline tests against tests/fake_opencode.py (standard-library unittest suite)

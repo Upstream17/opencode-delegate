@@ -1,6 +1,6 @@
 ---
 name: opencode-delegate
-description: Delegate bounded tasks to the locally installed OpenCode harness, via the opencode_delegate MCP tools (oc_run, oc_continue, oc_status, oc_result, ...) or scripts/delegate.py. The worker model is unset by default and follows the user's OpenCode configuration; pin one per task when it matters, e.g. the OpenCode Go DeepSeek V4.1 Flash route, which has a very large quota and accepts images. Use when the user asks to hand work to OpenCode or DeepSeek, to save GPT quota with an open-source worker, or to watch a worker in a TUI window.
+description: Delegate bounded tasks to the locally installed OpenCode harness, via the opencode_delegate MCP tools (oc_run, oc_continue, oc_inspect, oc_wait, oc_result, ...) or scripts/delegate.py. The worker model is unset by default and follows the user's OpenCode configuration; pin one per task when it matters, e.g. the OpenCode Go DeepSeek V4.1 Flash route, which has a very large quota and accepts images. Use when the user asks to hand work to OpenCode or DeepSeek, to save GPT quota with an open-source worker, or to watch a worker in a TUI window.
 ---
 
 # OpenCode delegation
@@ -71,14 +71,15 @@ are fallbacks for when the MCP server is unavailable or is itself what you are d
 | `oc_run` | New task in a NEW session (id reserved up front); shows the TUI window on it (one window per workspace). Returns `session_id`. |
 | `oc_continue` | Rework ONLY: same session, when you or the user judge this task worth another attempt. |
 | `oc_recover` | Resume a turn that died / timed out / was interrupted, on the SAME session. Inspect first; pass explicit inspection/idle acknowledgement flags. |
-| `oc_wait` | Wait for meaningful revision changes or completion (up to 30 s); other queries remain responsive. |
-| `oc_status` | Read-only JSON: state, liveness, `current_event`, `last_tool`, verification, `acceptance`, diagnostic `usage`. |
+| `oc_wait` | Wait for a task. **With `after_revision`** and no `until`, it is a progress wait (`change`, up to 30 s). **Without `after_revision`** and no `until`, it is a completion wait (`terminal`, default 3600 s, max 86400 s): intermediate progress is ignored until the task leaves `running` or the timeout elapses. A host that backgrounds long MCP calls may wake the agent when it finishes; otherwise the call blocks until the result. Keep the client MCP timeout above the requested wait. Call `oc_inspect action=status` for an immediate snapshot. |
 | `oc_result` | Final text plus evidence paths for a finished turn. |
-| `oc_sessions` | OpenCode sessions (scoped to the server's working dir, so it can be empty). |
-| `oc_tasks` | Delegated tasks newest-first with session ids and titles. |
-| `oc_read` | Tail a task's event stream, or export a session. |
+| `oc_inspect` | Read-only inspection selected by `action`: `status` (`task`; same data as former `oc_status`), `tasks` (`offset`/`limit`), `sessions`, `events` (`task`, optional `tail_lines`), `export` (`session_id`). Raw evidence may be untrusted. |
 | `oc_watch` / `oc_unwatch` | Open (or focus) / close the TUI window for a task's workspace. |
-| `oc_service` | `status` / `start` / `stop` the shared background service. |
+
+Shared-service management is deliberately not on the model-facing tool list. For the rare
+operator action use `python "<skill>/scripts/oc_admin.py" service status|start|stop`; the same
+guard rails apply (it refuses to stop while a task or TUI window is alive). Do not call it
+automatically after a task.
 
 `oc_run` / `oc_continue` / `oc_recover` return `accepted: true` only after the executor validates
 the operation under its task lock and publishes a matching startup receipt. This means accepted,
@@ -86,9 +87,15 @@ not completed. Each dispatch keeps an immutable prompt and startup receipt under
 `<state>/tasks/<task>/<dispatch_id>/`; paths in the response are authoritative.
 If startup is unconfirmed (`accepted: null`), inspect that receipt/status before retrying.
 
-Use `oc_wait {task, after_revision, timeout_seconds: 30}` with a revision from status/wait; heartbeat
-updates alone do not wake it. Completion, failure and meaningful activity do. Read `oc_result` and
-review evidence after the turn ends. `oc_status` preserves top-level activity aliases and adds the
+Use `oc_wait {task, after_revision}` for short progress waits; heartbeat updates alone do not wake it.
+When you are waiting for completion, call `oc_wait {task}` (no `after_revision`) or
+`oc_wait {task, until: "terminal", timeout_seconds: 3600}` once — it ignores intermediate progress and
+returns at a terminal/needs-review/human-takeover state or on timeout. The main agent chooses this
+blocking wait; a host with background MCP tasks may move it
+to the background and wake the agent when the tool returns. Otherwise the turn waits in the tool call
+without token cost. Wait callers must ensure the client MCP tool-call timeout exceeds the requested
+`timeout_seconds` (for example Codex `tool_timeout_sec` or DSH `toolCallTimeoutMs`). Read `oc_result`
+and review evidence after the turn ends. `oc_inspect` action=status preserves top-level activity aliases and adds the
 executor's heartbeat/process liveness diagnostics. Usage is diagnostic, never a reuse gate.
 
 Env overrides: `OC_DELEGATE_STATE`, `OC_DELEGATE_MODEL` (unset by default; a task that names no model
@@ -116,6 +123,10 @@ if that is unset too does OpenCode choose), `OC_DELEGATE_WATCH`,
 - The bundled `bridge/` CLI plugin is injected only into managed viewers through child environment
   configuration. It uses OpenCode's `ui.tabs.focus()` API and returns the actual selected tab.
   It adds no global OpenCode configuration, public listener, model calls or keystrokes.
+- `oc_watch` is also how the agent locates the TUI: its response reports `action` (`opened` or
+  `selected_tab`), the terminal's `pid`, the `workspace`, the `session_id`, and the bridge `ack`
+  (`active_session` and the ordered `tabs` session ids). The window remains one per workspace;
+  tabs are the task sessions. Do not spawn or assume a second window just to locate another task.
 - Viewer records live at `<state>/watch/<workspace-hash>.json`. Cross-process workspace locks serialize
   open/select/close operations. Records include OS process identity, not just PID. Unknown identity or
   failed tab acknowledgement preserves the window and returns an error.
@@ -154,12 +165,12 @@ acceptable choice.
 ### History is pulled by the worker, not pushed by the parent
 
 Workers share one OpenCode project and have a shell, so they fetch what they need themselves. When a task
-depends on earlier work, name the relevant sessions/ids in the brief (see `oc_tasks`) and tell the worker
+depends on earlier work, name the relevant sessions/ids in the brief (see `oc_inspect` action=tasks) and tell the worker
 to run `opencode session export <id>` (or `opencode session list`, project-scoped, label
 `codex-delegate:<task>`) and filter with `Select-String` / `ConvertFrom-Json` rather than dumping. Do not
 paraphrase another task's context into a brief. Naming a session sends that conversation's content to the
 worker's model destination, so the user decides whether a prior session is appropriate to hand over.
-`oc_status`'s `usage` block is diagnostic only, never a reuse gate.
+`oc_inspect` action=status's `usage` block is diagnostic only, never a reuse gate.
 
 ## Dispatch
 
@@ -178,7 +189,7 @@ The loop, all MCP:
 
 ```
 oc_run      {task, workspace, prompt}   -> session_id; opens the TUI window
-oc_wait     {task, after_revision}      -> wait for progress or completion
+oc_wait     {task} or {task, until:"terminal", timeout_seconds:3600} -> wait once for completion (host may background it)
 oc_result   {task}                      -> final text plus evidence paths
 oc_continue {task, prompt}              -> rework only
 oc_recover  {task, prompt}              -> only after a dead, timed-out or interrupted turn
@@ -201,8 +212,8 @@ service from a task that simply needed more time, and decide whether to `oc_reco
 
 ## Status, recovery, backends
 
-`oc_status` is read-only: it never starts OpenCode and never infers that tests passed. `oc_service
-status` prints the shared service URL (e.g. http://127.0.0.1:49374); the CLI equivalents
+`oc_inspect` action=status is read-only: it never starts OpenCode and never infers that tests passed.
+`oc_admin.py service status` prints the shared service URL (e.g. http://127.0.0.1:49374); the CLI equivalents
 (`delegate.py status`, `opencode service status`, `opencode pair`) are fallbacks for when MCP is down.
 
 - `continue` requires a completed turn and reuses the same session/workspace/model/backend.
@@ -269,19 +280,19 @@ args = ['C:\Path\To\opencode-delegate\mcp_server.py']
 | detached worker | ~150 MB |
 | MCP stdio shell (python) | ~20-50 MB, no port |
 
-Do NOT call `oc_service` (`stop`) or `oc_unwatch` automatically after a task finishes: leave the TUI
+Do NOT stop the shared service (`oc_admin.py service stop`) or call `oc_unwatch` automatically after a task finishes: leave the TUI
 window connected so the user can inspect output or continue interacting in it. When OpenCode has
 `service.disabled=true`, the helper automatically starts the shared service on dispatch and
 automatically stops it once all tasks finish and the user closes the TUI window. While a task is
 running in a managed TUI window, the injected bridge displays a flowing border and a `[ TAKE OVER Alt+T ]`
-control; if `oc_status`/`oc_wait` returns `state: "human_takeover"`, the user intentionally took over
+control; if `oc_inspect` action=status / `oc_wait` returns `state: "human_takeover"`, the user intentionally took over
 the session—do not auto-retry or call `oc_recover` until the user explicitly asks to hand control back.
-Only call `oc_service` (`stop`) or `oc_unwatch` when the user explicitly asks to shut them down. `mcp_probe.py`
+Only call `oc_admin.py service stop` or `oc_unwatch` when the user explicitly asks to shut them down. `mcp_probe.py`
 (beside this skill) drives the server by hand and times each response - the fastest way to tell a
 broken server from a broken client:
 
 ```powershell
-python "<skill>/mcp_probe.py" 45 oc_service '{"action":"status"}'
+python "<skill>/mcp_probe.py" 45 oc_inspect '{"action":"status","task":"<task>"}'
 ```
 
 Nothing in the runtime path hardcodes a user name or machine directory: the scripts resolve their own

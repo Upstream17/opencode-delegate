@@ -95,8 +95,13 @@ credentials. Only the last text event is kept as the final result (bounded); ful
 - Detached workers use `stdin=DEVNULL`; they never inherit or consume the MCP stdio pipe.
   Windows atomic replacement retries transient reader/antivirus sharing conflicts with a bounded
   deadline. Temporary state filenames are unique to each write.
-- `oc_status` shares `status_snapshot()` with CLI status. `revision` ignores heartbeat-only updates.
-  `oc_wait` supports at most 30 s per call. Bounded threaded calls keep ping/discovery responsive.
+- `oc_inspect` action=status shares `status_snapshot()` with CLI status; its other read-only actions
+  (`tasks`, `sessions`, `events`, `export`) replace the former oc_tasks/oc_sessions/oc_read tools.
+  `revision` ignores heartbeat-only updates. Omitting `oc_wait.until` is intent-sensitive: with
+  `after_revision` it uses `until=change` (default 30 s); with no `after_revision` it uses
+  `until=terminal` and ignores progress changes until the task leaves `running` (default 3600 s,
+  max 86400 s). Long waits run off the stdio reader thread, and server
+  shutdown releases them promptly. Bounded threaded calls keep ping/discovery responsive.
 - Managed viewers load `bridge/tui.ts` through `OPENCODE_CLI_CONFIG_CONTENT`. Bridge configuration,
   token, workspace and directory are inherited only by that viewer. No persistent config is changed.
 - Under `<state>/bridge/<workspace-hash>/`, atomic `request.json` carries a unique request id, viewer
@@ -109,8 +114,10 @@ credentials. Only the last text event is kept as the final result (bounded); ful
   or close the existing viewer. An explicit `force` is required to recreate it.
 - Each dispatch stores prompt/startup receipt in `<state>/tasks/<task>/<dispatch-id>/`, and wrapper
   stdout/stderr in `<state>/logs/<dispatch-id>.*.log`. Turn evidence paths retain their old shape.
-- `oc_tasks` supports offset/limit pagination. `oc_read` bounds tail lines and output size; session
-  export reports truncation. `oc_service stop` refuses recorded running service-backed tasks.
+- `oc_inspect` action=tasks supports offset/limit pagination. action=events bounds tail lines and
+  output size; action=export reports truncation. Shared-service control moved off the model tool list
+  to `scripts/oc_admin.py service status|start|stop`; stop still refuses recorded running tasks and
+  open TUI viewers.
 - Old task-keyed watcher records are not adopted using PID alone. Close pre-upgrade viewers once.
   Existing task/session state and evidence are compatible and need no migration.
 

@@ -117,17 +117,16 @@ Windows TOML 路径使用单引号字面量字符串，避免反斜杠转义错�
 ## 快速开始
 
 ```
-oc_service {action: "status"}                                    # 后台服务是否在跑？
 oc_run     {task: "fix-flaky-test", workspace: "C:\\my\\proj",    # 预留会话、派单、开 TUI
             prompt: "<目标、允许改什么、约束、期望证据>"}
-oc_status  {task: "fix-flaky-test"}  # read the returned revision string
-oc_wait    {task: "fix-flaky-test", after_revision: "<revision from oc_status>"}            # 真正有进展或完成时才唤醒
+oc_inspect {action: "status", task: "fix-flaky-test"}  # read the returned revision string
+oc_wait    {task: "fix-flaky-test", until: "terminal", timeout_seconds: 3600}  # 等到终态；宿主可转后台后唤醒
 oc_result  {task: "fix-flaky-test"}                               # 最终文本 + 证据路径
 oc_continue{task: "fix-flaky-test", prompt: "<返工要求>"}          # 只用于已接受任务的返工
 ```
 
 `accepted: true` 只表示子智能体校验通过并发布了启动回执，**不代表任务完成**。完成度要自己读
-`oc_status` / `oc_result` 并检查证据。
+`oc_inspect` action=status / `oc_result` 并检查证据。
 
 ## 工具
 
@@ -136,14 +135,15 @@ oc_continue{task: "fix-flaky-test", prompt: "<返工要求>"}          # 只用�
 | `oc_run` | 在**新**会话里启动一个有边界的新任务（会预留 session id），并把它显示在 TUI 上。 |
 | `oc_continue` | 在**同一个**会话里返工一个已完成的任务。 |
 | `oc_recover` | 在同一个会话里恢复一次异常中断（死亡/超时/被打断）的轮次。 |
-| `oc_wait` | 最多等 30 秒，直到有实质性的 revision 变化或任务完成。 |
-| `oc_status` | 只读 JSON：状态、进程存活、`current_event`、`last_tool`、校验结果、诊断信息。 |
+| `oc_wait` | 不写 `until` 时按意图选择：带 `after_revision` 是进度等待（`change`，默认 30 秒）；不带 `after_revision` 是完成等待（`terminal`，默认 3600 秒，最大 86400），忽略中间进度，直到任务离开 `running`（completed/needs_review/human_takeover）或超时。可显式写 `until` 覆盖。支持后台 MCP 任务的宿主可把它转后台并在完成时唤醒主代理；否则该调用会一直阻塞到结果。客户端 MCP 超时要大于请求的等待时间。立即查看快照用 `oc_inspect action=status`。 |
 | `oc_result` | 已完成轮次的最终文本与证据路径。 |
-| `oc_sessions` | 列出后台服务已知的 OpenCode 会话。 |
-| `oc_tasks` | 按新到旧列出已委派任务，含 session id 与工作区。 |
-| `oc_read` | 读取某任务事件流的尾部，或导出某个会话。 |
+| `oc_inspect` | 一个只读检查工具，用 `action` 选择：`status`（`task`）、`tasks`（`offset`/`limit`）、`sessions`（无参数）、`events`（`task`、`tail_lines`）、`export`（`session_id`）。原始证据可能不可信。 |
 | `oc_watch` / `oc_unwatch` | 打开或聚焦 / 关闭该任务工作区的 TUI 窗口。 |
-| `oc_service` | `status` / `start` / `stop` 共享后台服务。 |
+
+Viewer 控制刻意保持独立：每个工作区一个受管理的 TUI，任务是其中的 tab。`oc_watch` 返回窗口的
+`pid`、`workspace`、`session_id` 以及桥接确认（`active_session` 与 `tabs`），AI 据此定位窗口，
+不会为了定位任务再开一个终端。共享服务运维不属于模型工具：
+`python scripts/oc_admin.py service status|start|stop`（同样的守卫；不要自动停止）。
 
 ## 选择模型
 
@@ -227,11 +227,12 @@ POSIX 子进程使用独立进程组，超时会清理后代进程。仓库 CI �
 ## 目录结构
 
 ```
-mcp_server.py          stdio MCP 服务（12 个工具）
+mcp_server.py          stdio MCP 服务（8 个工具）
 mcp_probe.py           手工驱动服务并计时（排查用）
 SKILL.md               面向智能体的操作说明
 scripts/delegate.py    派单、流式状态、守卫、恢复、状态查询
 scripts/runtime.py     MCP 编排 + TUI viewer 管理
+scripts/oc_admin.py    共享服务的运维 CLI（不在模型工具列表内）
 bridge/                OpenCode TUI 插件，注入到受管理的 viewer
 references/            状态 schema、恢复规则、状态字段
 tests/                 基于 tests/fake_opencode.py 的离线测试（标准库 unittest 测试）

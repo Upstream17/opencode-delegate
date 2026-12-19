@@ -14,6 +14,7 @@
     "references/operations.md",
     "scripts/delegate.py",
     "scripts/runtime.py",
+    "scripts/oc_admin.py",
     "agents/openai.yaml",
     "mcp_server.py",
     "mcp_probe.py",

@@ -509,7 +509,7 @@ def watch(task, force=False):
                 record.update(task=task, session_id=session_id)
                 delegate.write_json(path, record)
                 return {'action': 'selected_tab', 'pid': record['pid'], 'session_id': session_id,
-                        'ack': reply}
+                        'workspace': workspace, 'ack': reply}
         elif record and delegate.pid_alive(record.get('pid')):
             raise RuntimeError('Recorded PID has an unverified identity; window was preserved')
         # Do not silently kill pre-upgrade windows recorded only by task/PID.
@@ -547,7 +547,8 @@ def watch(task, force=False):
             close_viewer(record)
             raise
         reply = switch_tab(record, bridge, session_id, timeout=20)
-        return {'action': 'opened', 'pid': proc.pid, 'session_id': session_id, 'ack': reply}
+        return {'action': 'opened', 'pid': viewer_pid, 'session_id': session_id,
+                'workspace': workspace, 'ack': reply}
 
 
 def unwatch(task):
@@ -715,12 +716,30 @@ def status(task, include_usage=True):
     return result
 
 
-def wait(task, after_revision=None, timeout=30):
+WAIT_MODES = ('change', 'terminal')
+WAIT_DEFAULT_SECONDS = {'change': 30, 'terminal': 3600}
+WAIT_MAX_SECONDS = 86400
+_wait_shutdown = threading.Event()
+
+
+def request_shutdown():
+    """Release every outstanding oc_wait promptly when the stdio server is closing."""
+    _wait_shutdown.set()
+
+
+def wait(task, after_revision=None, timeout=30, until='change'):
+    if until not in WAIT_MODES:
+        raise ValueError('until must be one of: ' + ', '.join(WAIT_MODES))
+    if timeout < 0 or timeout > WAIT_MAX_SECONDS:
+        raise ValueError(f'timeout_seconds must be between 0 and {WAIT_MAX_SECONDS}')
     deadline = time.monotonic() + timeout
     while True:
         snapshot = status(task, include_usage=False)
-        if snapshot['state'] != 'running' or snapshot['revision'] != after_revision:
+        terminal = snapshot['state'] != 'running'
+        if terminal or (until == 'change' and snapshot['revision'] != after_revision):
             return {'changed': snapshot['revision'] != after_revision, 'timed_out': False, 'status': snapshot}
+        if _wait_shutdown.is_set():
+            return {'changed': False, 'timed_out': True, 'status': snapshot, 'shutdown': True}
         if time.monotonic() >= deadline:
             return {'changed': False, 'timed_out': True, 'status': snapshot}
         time.sleep(.2)
@@ -742,15 +761,63 @@ def cli(args, timeout=60, *, use_live_service=False):
     return {'exit_code': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr[:1000]}
 
 
+def inspect(args):
+    """Dispatch the one model-facing read-only inspection tool by action."""
+    action = args.get('action')
+    allowed = {
+        'status': {'task'},
+        'tasks': {'offset', 'limit'},
+        'sessions': set(),
+        'events': {'task', 'tail_lines'},
+        'export': {'session_id'},
+    }
+    if action not in allowed:
+        raise ValueError('Unknown oc_inspect action: ' + str(action))
+    extra = set(args) - {'action'} - allowed[action]
+    if extra:
+        raise ValueError('Unexpected argument(s) for oc_inspect action ' + action + ': '
+                         + ', '.join(sorted(extra)))
+    if action == 'status':
+        if 'task' not in args:
+            raise ValueError('oc_inspect action=status requires task')
+        return status(args['task'])
+    if action == 'tasks':
+        return call_tool('oc_tasks', {key: args[key] for key in ('offset', 'limit') if key in args})
+    if action == 'sessions':
+        return call_tool('oc_sessions', {})
+    if action == 'events':
+        if 'task' not in args:
+            raise ValueError('oc_inspect action=events requires task')
+        forwarded = {'task': args['task']}
+        if 'tail_lines' in args:
+            forwarded['tail_lines'] = args['tail_lines']
+        return call_tool('oc_read', forwarded)
+    if 'session_id' not in args:
+        raise ValueError('oc_inspect action=export requires session_id')
+    return call_tool('oc_read', {'session_id': args['session_id']})
+
+
 def call_tool(name, args):
     if 'task' in args:
         delegate.validate_task(args['task'])
     if name in ('oc_run', 'oc_continue', 'oc_recover'):
         return dispatch(name.removeprefix('oc_'), args)
+    if name == 'oc_inspect':
+        return inspect(args)
+    # The individual introspection and service branches remain as internal/CLI
+    # entry points; the model-facing MCP surface exposes read-only inspection
+    # through oc_inspect and viewer control through oc_watch/oc_unwatch.
     if name == 'oc_status':
         return status(args['task'])
     if name == 'oc_wait':
-        return wait(args['task'], args.get('after_revision'), args.get('timeout_seconds', 30))
+        after_revision = args.get('after_revision')
+        # Omitting until is intent-sensitive: a progress waiter passes after_revision;
+        # a completion waiter has no prior revision and gets the terminal wait.
+        until = args.get('until') or ('change' if after_revision is not None else 'terminal')
+        if until not in WAIT_MODES:
+            raise ValueError('until must be one of: ' + ', '.join(WAIT_MODES))
+        timeout = args.get('timeout_seconds', WAIT_DEFAULT_SECONDS[until])
+        return wait(args['task'], after_revision, timeout, until)
     if name == 'oc_result':
         state = read_state(args['task'])
         return {key: state.get(key) for key in ('task', 'status', 'turn', 'session_id', 'exit_code',

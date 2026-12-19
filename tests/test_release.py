@@ -108,7 +108,7 @@ class ReleaseTest(unittest.TestCase):
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r['id'] for r in replies], [1, 2, 3])
         self.assertEqual(replies[0]['result']['serverInfo']['version'], '0.4.1')
-        self.assertEqual(len(replies[1]['result']['tools']), 12)
+        self.assertEqual(len(replies[1]['result']['tools']), 8)
 
 
 if __name__ == '__main__':

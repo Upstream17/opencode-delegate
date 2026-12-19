@@ -84,11 +84,15 @@ class MCPTest(unittest.TestCase):
         for task in ('../bad', 'CON', '/absolute', 'x/y'):
             with self.assertRaises(ValueError):
                 mcp_server._call_tool('oc_run', self.args(task))
-        for args in ({'task':'one', 'tail_lines':-1}, {'task':'one','tail_lines':True}):
+        for args in ({'action':'events', 'task':'one', 'tail_lines':-1},
+                     {'action':'events', 'task':'one', 'tail_lines':True}):
             with self.assertRaises(ValueError):
-                mcp_server._call_tool('oc_read', args)
-        with self.assertRaises(ValueError):
-            mcp_server._call_tool('oc_service', {'action':'delete'})
+                mcp_server._call_tool('oc_inspect', args)
+        for args in ({'action':'status'}, {'action':'tasks', 'task':'one'},
+                     {'action':'events', 'task':'one', 'session_id':'ses_one'},
+                     {'action':'export'}, {'action':'delete'}):
+            with self.assertRaises(ValueError):
+                mcp_server._call_tool('oc_inspect', args)
         self.assertEqual(list(self.state.iterdir()), [])
 
     def test_detached_worker_does_not_inherit_mcp_stdin(self):
@@ -198,9 +202,40 @@ class MCPTest(unittest.TestCase):
             response = runtime.watch('one')
         self.assertEqual(response['action'], 'selected_tab')
         self.assertEqual(response['pid'], 1234)
+        self.assertEqual(response['workspace'], str(self.workspace))
         switch.assert_called_once()
         spawn.assert_not_called()
         close.assert_not_called()
+
+    def test_watch_open_returns_viewer_pid_workspace_and_acknowledgement(self):
+        delegate.write_json(self.state / 'one.json', dict(
+            task='one', workspace=str(self.workspace), session_id='ses_one',
+            observed_session_id='ses_one', backend={'kind': 'standalone'}))
+        reply = {'ok': True, 'pid': 4321, 'active_session': 'ses_one',
+                 'tabs': [{'sessionID': 'ses_one'}]}
+        with mock.patch.object(runtime, 'launch_viewer', return_value=(4321, {'pid': 4321})) as launch, \
+             mock.patch.object(runtime, 'switch_tab', return_value=reply) as switch:
+            response = runtime.watch('one')
+        self.assertEqual(response['action'], 'opened')
+        self.assertEqual(response['pid'], 4321)
+        self.assertEqual(response['session_id'], 'ses_one')
+        self.assertEqual(response['workspace'], str(self.workspace))
+        self.assertEqual(response['ack'], reply)
+        launch.assert_called_once()
+        switch.assert_called_once()
+        registry, _ = runtime.viewer_files(str(self.workspace))
+        self.assertTrue(registry.exists())
+
+    def test_inspect_dispatches_status_and_tasks(self):
+        delegate.write_json(self.state / 'one.json', dict(
+            task='one', workspace=str(self.workspace), status='running', event_count=2,
+            heartbeat_at=delegate.utc_now(), wrapper_pid=os.getpid()))
+        via_inspect = mcp_server._call_tool('oc_inspect', {'action':'status', 'task':'one'})
+        self.assertEqual(via_inspect['state'], 'running')
+        self.assertEqual(via_inspect['events'], 2)
+        listed = mcp_server._call_tool('oc_inspect', {'action':'tasks'})
+        self.assertEqual(listed['count'], 1)
+        self.assertEqual(listed['tasks'][0]['task'], 'one')
 
     def test_recycled_pid_cannot_be_killed(self):
         with mock.patch.object(runtime, 'process_identity', return_value={'pid':123,'created':'new'}), \
@@ -258,6 +293,68 @@ class MCPTest(unittest.TestCase):
         self.assertTrue(result['timed_out'])
         delegate.write_json(path, record | {'event_count':2})
         self.assertTrue(runtime.wait('one', revision, 1)['changed'])
+
+    def test_wait_terminal_ignores_progress_and_waits_for_terminal(self):
+        path = self.state / 'one.json'
+        record = dict(task='one', status='running', event_count=1,
+                      heartbeat_at=delegate.utc_now(), wrapper_pid=os.getpid())
+        delegate.write_json(path, record)
+        revision = runtime.status('one')['revision']
+        delegate.write_json(path, record | {'event_count': 2})
+        result = runtime.wait('one', revision, .05, until='terminal')
+        self.assertTrue(result['timed_out'])
+        self.assertEqual(result['status']['state'], 'running')
+        delegate.write_json(path, record | {'event_count': 3, 'status': 'completed'})
+        result = runtime.wait('one', revision, 1, until='terminal')
+        self.assertFalse(result['timed_out'])
+        self.assertEqual(result['status']['state'], 'completed')
+
+    def test_wait_schema_allows_long_terminal_and_rejects_bad_values(self):
+        mcp_server.validate_arguments('oc_wait', {'task': 'one', 'until': 'terminal',
+                                                  'timeout_seconds': 86400})
+        for args in ({'task': 'one', 'until': 'bogus'},
+                     {'task': 'one', 'until': 'terminal', 'timeout_seconds': 86401},
+                     {'task': 'one', 'until': 'terminal', 'timeout_seconds': -1}):
+            with self.assertRaises(ValueError):
+                mcp_server._call_tool('oc_wait', args)
+        with self.assertRaises(ValueError):
+            runtime.wait('one', timeout=1, until='bogus')
+
+    def test_wait_default_until_depends_on_after_revision(self):
+        delegate.write_json(self.state / 'one.json', dict(
+            task='one', status='running', event_count=1,
+            heartbeat_at=delegate.utc_now(), wrapper_pid=os.getpid()))
+        terminal = mcp_server._call_tool('oc_wait', {'task': 'one', 'timeout_seconds': 0})
+        self.assertTrue(terminal['timed_out'])
+        self.assertEqual(terminal['status']['state'], 'running')
+        progress = mcp_server._call_tool(
+            'oc_wait', {'task': 'one', 'after_revision': 'stale', 'timeout_seconds': 0})
+        self.assertFalse(progress['timed_out'])
+        self.assertTrue(progress['changed'])
+
+    def test_shutdown_releases_long_terminal_wait(self):
+        delegate.write_json(self.state / 'one.json', dict(
+            task='one', status='running', event_count=1,
+            heartbeat_at=delegate.utc_now(), wrapper_pid=os.getpid()))
+        env = runtime.child_env() | {'OC_DELEGATE_STATE': str(self.state)}
+        proc = subprocess.Popen([sys.executable, '-B', str(ROOT / 'mcp_server.py')],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding='utf-8', env=env)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        msg = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+               'params': {'name': 'oc_wait',
+                          'arguments': {'task': 'one', 'until': 'terminal', 'timeout_seconds': 3600}}}
+        proc.stdin.write(json.dumps(msg) + '\n')
+        proc.stdin.flush()
+        time.sleep(.5)
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail('server did not exit promptly while an oc_wait was outstanding')
+        self.assertEqual(proc.returncode, 0)
+        proc.stdout.close()
+        proc.stderr.close()
 
     def test_stdio_ping_remains_responsive_during_wait(self):
         delegate.write_json(self.state / 'one.json', dict(task='one',status='running', event_count=1,
