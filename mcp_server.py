@@ -213,6 +213,14 @@ TOOLS = [{'name': 'oc_run',
                   'idempotentHint': True}}]
 
 _output_lock = threading.Lock()
+_inflight = {}
+_inflight_lock = threading.Lock()
+
+
+def _request_key(msg_id):
+    if isinstance(msg_id, (str, int)) and not isinstance(msg_id, bool):
+        return (type(msg_id), msg_id)
+    return None
 
 
 def validate_arguments(name, args):
@@ -246,9 +254,9 @@ def validate_arguments(name, args):
             raise ValueError('Invalid ' + key)
 
 
-def _call_tool(name, args):
+def _call_tool(name, args, cancel_event=None):
     validate_arguments(name, args)
-    return runtime.call_tool(name, args)
+    return runtime.call_tool(name, args, cancel_event=cancel_event)
 
 
 def _reply(msg_id, result=None, error=None):
@@ -259,13 +267,17 @@ def _reply(msg_id, result=None, error=None):
         sys.stdout.flush()
 
 
-def _invoke(msg):
+def _invoke(msg, cancel=None):
     params = msg.get('params') or {}
     try:
-        out = _call_tool(params.get('name'), params.get('arguments', {}))
+        out = _call_tool(params.get('name'), params.get('arguments', {}), cancel_event=cancel)
+        if cancel is not None and cancel.is_set():
+            return
         _reply(msg['id'], {'content':[{'type':'text','text':json.dumps(out, ensure_ascii=False)}],
                           'structuredContent':out, 'isError':False})
     except Exception as exc:
+        if cancel is not None and cancel.is_set():
+            return
         out = {'ok':False, 'error':{'code':type(exc).__name__, 'message':str(exc)}}
         _reply(msg['id'], {'content':[{'type':'text','text':json.dumps(out, ensure_ascii=False)}],
                           'structuredContent':out, 'isError':True})
@@ -279,9 +291,15 @@ def main():
     # Blocking waits run off the reader thread; ping and discovery stay responsive.
     pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix='mcp')
     slots = threading.BoundedSemaphore(64)
-    def invoke(msg):
-        try: _invoke(msg)
-        finally: slots.release()
+    def invoke(msg, key, cancel):
+        try:
+            _invoke(msg, cancel)
+        finally:
+            if key is not None:
+                with _inflight_lock:
+                    if _inflight.get(key) is cancel:
+                        del _inflight[key]
+            slots.release()
     try:
         for line in sys.stdin:
             try:
@@ -294,6 +312,12 @@ def main():
                 continue
             method = msg.get('method')
             if 'id' not in msg:
+                if method == 'notifications/cancelled':
+                    key = _request_key((msg.get('params') or {}).get('requestId'))
+                    with _inflight_lock:
+                        event = _inflight.get(key)
+                    if event is not None:
+                        event.set()
                 continue
             msg_id = msg['id']
             if method == 'initialize':
@@ -304,7 +328,21 @@ def main():
             elif method == 'ping': _reply(msg_id, {})
             elif method == 'tools/list': _reply(msg_id, {'tools':TOOLS})
             elif method == 'tools/call':
-                if slots.acquire(blocking=False): pool.submit(invoke, msg)
+                if slots.acquire(blocking=False):
+                    key = _request_key(msg_id)
+                    cancel = threading.Event()
+                    if key is not None:
+                        with _inflight_lock:
+                            _inflight[key] = cancel
+                    try:
+                        pool.submit(invoke, msg, key, cancel)
+                    except Exception:
+                        if key is not None:
+                            with _inflight_lock:
+                                if _inflight.get(key) is cancel:
+                                    del _inflight[key]
+                        slots.release()
+                        raise
                 else: _reply(msg_id, error={'code':-32000,'message':'Too many pending calls'})
             else: _reply(msg_id, error={'code':-32601,'message':'Method not found'})
     finally:

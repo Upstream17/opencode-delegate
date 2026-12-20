@@ -356,6 +356,54 @@ class MCPTest(unittest.TestCase):
         proc.stdout.close()
         proc.stderr.close()
 
+    def test_wait_retries_transient_read_errors_and_handles_missing(self):
+        missing = runtime.wait('nope', timeout=0, until='terminal')
+        self.assertFalse(missing['changed'])
+        self.assertFalse(missing['timed_out'])
+        self.assertEqual(missing['status']['state'], 'missing')
+        calls = [PermissionError('locked'), json.JSONDecodeError('partial', '{', 0),
+                 {'state': 'completed', 'revision': 'rev1'}]
+        def fake_status(_task, include_usage=False):
+            item = calls.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with mock.patch.object(runtime, 'status', side_effect=fake_status):
+            result = runtime.wait('one', timeout=2, until='terminal')
+        self.assertTrue(result['changed'])
+        self.assertEqual(result['status']['state'], 'completed')
+
+    def test_cancelled_notification_stops_wait_without_reply(self):
+        delegate.write_json(self.state / 'one.json', dict(
+            task='one', status='running', event_count=1,
+            heartbeat_at=delegate.utc_now(), wrapper_pid=os.getpid()))
+        env = runtime.child_env() | {'OC_DELEGATE_STATE': str(self.state)}
+        proc = subprocess.Popen([sys.executable, '-B', str(ROOT / 'mcp_server.py')],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding='utf-8', env=env)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        responses = queue.Queue()
+        threading.Thread(target=lambda: [responses.put(json.loads(line)) for line in proc.stdout],
+                         daemon=True).start()
+        proc.stdin.write(json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'oc_wait',
+                       'arguments': {'task': 'one', 'until': 'terminal', 'timeout_seconds': 3600}}
+        }) + '\n')
+        proc.stdin.flush()
+        time.sleep(.3)
+        proc.stdin.write(json.dumps({
+            'jsonrpc': '2.0', 'method': 'notifications/cancelled',
+            'params': {'requestId': 1}
+        }) + '\n')
+        proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'ping'}) + '\n')
+        proc.stdin.flush()
+        reply = responses.get(timeout=2)
+        self.assertEqual(reply['id'], 2)
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertTrue(responses.empty())
+
     def test_stdio_ping_remains_responsive_during_wait(self):
         delegate.write_json(self.state / 'one.json', dict(task='one',status='running', event_count=1,
             heartbeat_at=delegate.utc_now(), wrapper_pid=os.getpid()))

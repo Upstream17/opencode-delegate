@@ -727,22 +727,35 @@ def request_shutdown():
     _wait_shutdown.set()
 
 
-def wait(task, after_revision=None, timeout=30, until='change'):
+def wait(task, after_revision=None, timeout=30, until='change', cancel_event=None):
     if until not in WAIT_MODES:
         raise ValueError('until must be one of: ' + ', '.join(WAIT_MODES))
     if timeout < 0 or timeout > WAIT_MAX_SECONDS:
         raise ValueError(f'timeout_seconds must be between 0 and {WAIT_MAX_SECONDS}')
     deadline = time.monotonic() + timeout
+    read_errors = 0
     while True:
-        snapshot = status(task, include_usage=False)
+        if _wait_shutdown.is_set():
+            return {'changed': False, 'timed_out': True, 'shutdown': True}
+        if cancel_event is not None and cancel_event.is_set():
+            return {'changed': False, 'timed_out': False, 'cancelled': True}
+        try:
+            snapshot = status(task, include_usage=False)
+            read_errors = 0
+        except (PermissionError, json.JSONDecodeError):
+            read_errors += 1
+            if read_errors >= 5 or time.monotonic() >= deadline:
+                raise
+            cancel_event.wait(.2) if cancel_event is not None else time.sleep(.2)
+            continue
         terminal = snapshot['state'] != 'running'
         if terminal or (until == 'change' and snapshot['revision'] != after_revision):
-            return {'changed': snapshot['revision'] != after_revision, 'timed_out': False, 'status': snapshot}
-        if _wait_shutdown.is_set():
-            return {'changed': False, 'timed_out': True, 'status': snapshot, 'shutdown': True}
+            changed = (snapshot['revision'] != after_revision
+                       and not (after_revision is None and snapshot['state'] == 'missing'))
+            return {'changed': changed, 'timed_out': False, 'status': snapshot}
         if time.monotonic() >= deadline:
             return {'changed': False, 'timed_out': True, 'status': snapshot}
-        time.sleep(.2)
+        cancel_event.wait(.2) if cancel_event is not None else time.sleep(.2)
 
 
 def cli(args, timeout=60, *, use_live_service=False):
@@ -797,7 +810,7 @@ def inspect(args):
     return call_tool('oc_read', {'session_id': args['session_id']})
 
 
-def call_tool(name, args):
+def call_tool(name, args, cancel_event=None):
     if 'task' in args:
         delegate.validate_task(args['task'])
     if name in ('oc_run', 'oc_continue', 'oc_recover'):
@@ -817,7 +830,7 @@ def call_tool(name, args):
         if until not in WAIT_MODES:
             raise ValueError('until must be one of: ' + ', '.join(WAIT_MODES))
         timeout = args.get('timeout_seconds', WAIT_DEFAULT_SECONDS[until])
-        return wait(args['task'], after_revision, timeout, until)
+        return wait(args['task'], after_revision, timeout, until, cancel_event=cancel_event)
     if name == 'oc_result':
         state = read_state(args['task'])
         return {key: state.get(key) for key in ('task', 'status', 'turn', 'session_id', 'exit_code',
