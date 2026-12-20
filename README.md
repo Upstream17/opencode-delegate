@@ -43,33 +43,21 @@ readiness check and the worker instruction to include in every prompt.
 
 ## Install
 
-You need Node.js 16+, Python 3.9+, and an OpenCode installation that can already use a model.
-The launcher discovers Python automatically; it does not install Python, purchase a subscription,
-or edit your OpenCode configuration.
+You need an OpenCode installation that can already use a model, plus [uv](https://docs.astral.sh/uv/)
+(recommended) to run the published PyPI package without installing or pinning Python manually.
 
-### Recommended: one npm install command
+### Recommended: run from PyPI with `uvx`
 
-```bash
-npm install -g --allow-git=all github:Upstream17/opencode-delegate
-```
+`opencode-delegate` is published on [PyPI](https://pypi.org/project/opencode-delegate/) with **no
+third-party Python dependencies**. `uvx` manages the Python runtime and isolated environment
+automatically — you do not need to configure an interpreter path.
 
-This installs from the public GitHub repository without a manual clone. The package is **not yet
-published to the npm registry**, so `npm install -g opencode-delegate` is not available yet. That
-short command becomes available after publication. GitHub-source installs may require Git.
-
-`--allow-git=all` explicitly permits Git sources for this invocation because npm 12 disables them
-by default; it does not change global npm settings. Older npm versions that do not recognize this
-option can omit it.
-
-### Add the server to your MCP client
-
-Installing a tool and registering it with an agent are separate steps. For clients using
-`mcpServers`, such as Claude Desktop and Claude Code, add:
+For clients using `mcpServers`, such as Claude Desktop and Claude Code, add:
 
 ```json
 {
   "mcpServers": {
-    "opencode_delegate": { "command": "opencode-delegate", "args": [] }
+    "opencode_delegate": { "command": "uvx", "args": ["opencode-delegate"] }
   }
 }
 ```
@@ -78,20 +66,34 @@ For Codex, add to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.opencode_delegate]
-command = 'opencode-delegate'
-args = []
+command = 'uvx'
+args = ['opencode-delegate']
 ```
 
 Restart the client. The default model comes from OpenCode's current configuration; you do not
 need to choose it again in the MCP settings.
 
-<details>
-<summary>Skip the global install: let the client download and run with npx</summary>
+To manage the shared background service from a shell without a source checkout:
 
-Replace the command and arguments above with:
+```bash
+uvx --from opencode-delegate opencode-delegate-admin service status
+```
+
+<details>
+<summary>Alternative: install via npm / npx (requires Node.js 16+ and Python 3.9+)</summary>
+
+The launcher discovers Python automatically; it does not install Python, purchase a subscription,
+or edit your OpenCode configuration.
+
+```bash
+npm install -g opencode-delegate
+```
+
+Register it in `mcpServers` as `{ "command": "opencode-delegate", "args": [] }`, or skip the global
+install with:
 
 ```json
-{ "command": "npx", "args": ["--allow-git=all", "-y", "github:Upstream17/opencode-delegate"] }
+{ "command": "npx", "args": ["-y", "opencode-delegate"] }
 ```
 
 This is a stdio server: waiting for MCP requests after launch is normal. Usually the MCP client
@@ -249,6 +251,7 @@ these branches; a configured real OpenCode provider is still required for end-to
 ```
 mcp_server.py          stdio MCP server (8 tools)
 mcp_probe.py           drive the server by hand and time responses (debugging)
+pyproject.toml         PyPI packaging (`uvx opencode-delegate`)
 SKILL.md               agent-facing operating instructions
 scripts/delegate.py    dispatch, streaming state, guards, recovery, status
 scripts/runtime.py     MCP orchestration + TUI viewer management

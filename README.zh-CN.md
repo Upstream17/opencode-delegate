@@ -38,30 +38,20 @@ Claude Code、Claude Desktop、Cursor、Cline、Continue、Zed、Windsurf。主�
 
 ## 安装
 
-需要 Node.js 16+、Python 3.9+，以及已能正常调用模型的 OpenCode。启动器会自动查找 Python；
-它不会替你安装 Python、购买模型订阅或修改 OpenCode 配置。
+需要已能正常调用模型的 OpenCode，以及 [uv](https://docs.astral.sh/uv/)（推荐）。通过 `uvx` 可直接
+从 PyPI 启动，无需手动安装或指定 Python 路径。
 
-### 推荐：一条 npm 命令安装
+### 推荐：通过 `uvx` 从 PyPI 一键运行
 
-```bash
-npm install -g --allow-git=all github:Upstream17/opencode-delegate
-```
+`opencode-delegate` 已发布至 [PyPI](https://pypi.org/project/opencode-delegate/)，**无任何第三方
+Python 依赖**。`uvx` 会自动管理 Python 运行时和隔离环境，不需要写死解释器路径。
 
-这会直接从公开 GitHub 仓库安装，无需手动 clone。当前尚未发布到 npm registry，所以暂时不要使用
-`npm install -g opencode-delegate`；正式发布后才可改用这个短命令。GitHub 来源安装可能需要 Git。
-
-npm 12 默认禁止 Git 来源，`--allow-git=all` 为本次安装显式放行，不修改全局 npm 设置。
-不识别该选项的旧版 npm 可以省略它。
-
-### 将服务添加到 MCP 客户端
-
-安装与注册是两件事：npm 安装工具，客户端配置决定哪个智能体可以调用它。
 Claude Desktop、Claude Code 等使用 `mcpServers` 的客户端添加：
 
 ```json
 {
   "mcpServers": {
-    "opencode_delegate": { "command": "opencode-delegate", "args": [] }
+    "opencode_delegate": { "command": "uvx", "args": ["opencode-delegate"] }
   }
 }
 ```
@@ -70,19 +60,31 @@ Codex 在 `~/.codex/config.toml` 中添加：
 
 ```toml
 [mcp_servers.opencode_delegate]
-command = 'opencode-delegate'
-args = []
+command = 'uvx'
+args = ['opencode-delegate']
 ```
 
 保存后重启客户端。模型默认沿用 OpenCode 当前配置，无需在 MCP 中重复选择。
 
-<details>
-<summary>不想全局安装：让客户端通过 npx 自动下载并启动</summary>
+如需在命令行里管理共享后台服务（无需源码目录）：
 
-把上面的命令换成：
+```bash
+uvx --from opencode-delegate opencode-delegate-admin service status
+```
+
+<details>
+<summary>备选：通过 npm / npx 安装（需要 Node.js 16+ 和 Python 3.9+）</summary>
+
+启动器会自动查找 Python；它不会替你安装 Python、购买模型订阅或修改 OpenCode 配置。
+
+```bash
+npm install -g opencode-delegate
+```
+
+全局安装后在 `mcpServers` 中配置 `{ "command": "opencode-delegate", "args": [] }`；不想全局安装则改为：
 
 ```json
-{ "command": "npx", "args": ["--allow-git=all", "-y", "github:Upstream17/opencode-delegate"] }
+{ "command": "npx", "args": ["-y", "opencode-delegate"] }
 ```
 
 这是 stdio 服务，启动后等待 MCP 请求是正常行为；通常应由客户端启动，而非手工守着终端。
@@ -229,6 +231,7 @@ POSIX 子进程使用独立进程组，超时会清理后代进程。仓库 CI �
 ```
 mcp_server.py          stdio MCP 服务（8 个工具）
 mcp_probe.py           手工驱动服务并计时（排查用）
+pyproject.toml         PyPI 打包配置（`uvx opencode-delegate`）
 SKILL.md               面向智能体的操作说明
 scripts/delegate.py    派单、流式状态、守卫、恢复、状态查询
 scripts/runtime.py     MCP 编排 + TUI viewer 管理

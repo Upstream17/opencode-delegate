@@ -258,14 +258,15 @@ See `references/operations.md` for the state schema, recovery rules and status f
   `websearch` tool, which has returned `Web search cancelled`.
 - Watch for a *definition mismatch*, not just a wrong number: restate the metric explicitly in the prompt
   and recompute counts yourself.
-- Registering the server in `config.toml`: write Windows paths as TOML literal strings (`'D:\path'`) or
+- Registering the server in `config.toml`: prefer `uvx opencode-delegate` (no interpreter path).
+  For a local source checkout, write Windows paths as TOML literal strings (`'D:\path'`) or
   double every backslash; a single `\P` in a basic string is an invalid escape that breaks Codex startup.
   Validate written TOML with `tomllib.load` before finishing.
 
 ```toml
 [mcp_servers.opencode_delegate]
-command = 'C:\Path\To\python.exe'
-args = ['C:\Path\To\opencode-delegate\mcp_server.py']
+command = 'uvx'
+args = ['opencode-delegate']
 ```
 
 - If an in-app MCP call hangs while `mcp_probe.py` answers the same tool in milliseconds, the server is
@@ -298,8 +299,9 @@ python "<skill>/mcp_probe.py" 45 oc_inspect '{"action":"status","task":"<task>"}
 Nothing in the runtime path hardcodes a user name or machine directory: the scripts resolve their own
 location from `__file__`, the state root defaults to `$CODEX_HOME/opencode-delegate/state` and otherwise
 to `~/.opencode-delegate/state` (`OC_DELEGATE_STATE` overrides), and the OpenCode executable is discovered
-at run time (`delegate.py --opencode` overrides). The one machine-specific piece is the registration block
-above, which must name an absolute interpreter and this skill's absolute `mcp_server.py`. `mcp_server.py`
+at run time (`delegate.py --opencode` overrides). Registered via `uvx opencode-delegate` (recommended),
+no machine-specific path is needed; for a local source checkout, point the client at an absolute Python
+interpreter and this skill's absolute `mcp_server.py`. `mcp_server.py`
 is a plain stdio MCP server, so Claude Code, Cursor, Cline, Continue and Zed can register it the same way
 (macOS/Linux windowed viewer launching is experimental and requires a desktop terminal; set
 `OC_DELEGATE_TERMINAL` to override). See `README.md` for per-client registration snippets.
