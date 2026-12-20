@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,15 @@ class ReleaseTest(unittest.TestCase):
         proc = subprocess.run(['node', str(ROOT / 'tests/test_launcher.cjs')],
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_release_versions_match(self):
+        pkg_ver = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
+        py_text = (ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+        py_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"$', py_text).group(1)
+        srv_text = (ROOT / 'mcp_server.py').read_text(encoding='utf-8')
+        srv_ver = re.search(r"(?m)^SERVER_VERSION\s*=\s*'([^']+)'$", srv_text).group(1)
+        self.assertEqual(pkg_ver, srv_ver)
+        self.assertEqual(py_ver, srv_ver)
 
     @unittest.skipUnless(shutil.which('node'), 'Node is needed only for npm launcher tests')
     def test_actual_launcher_handshake_is_pure_jsonrpc(self):

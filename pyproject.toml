@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "opencode-delegate"
+version = "0.4.1"
+description = "Delegate bounded tasks from any MCP client to a local OpenCode worker, so premium model quota is spent on scoping and review instead of execution."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Upstream17" }]
+requires-python = ">=3.9"
+keywords = ["mcp", "model-context-protocol", "opencode", "deepseek", "delegate", "subagent"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/Upstream17/opencode-delegate"
+Repository = "https://github.com/Upstream17/opencode-delegate"
+
+[project.scripts]
+opencode-delegate = "opencode_delegate.mcp_server:main"
+opencode-delegate-admin = "opencode_delegate.scripts.oc_admin:main"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.force-include]
+"mcp_server.py" = "opencode_delegate/mcp_server.py"
+"mcp_probe.py" = "opencode_delegate/mcp_probe.py"
+"scripts/delegate.py" = "opencode_delegate/scripts/delegate.py"
+"scripts/runtime.py" = "opencode_delegate/scripts/runtime.py"
+"scripts/oc_admin.py" = "opencode_delegate/scripts/oc_admin.py"
+"bridge/package.json" = "opencode_delegate/bridge/package.json"
+"bridge/tui.ts" = "opencode_delegate/bridge/tui.ts"
+"references/operations.md" = "opencode_delegate/references/operations.md"
+"SKILL.md" = "opencode_delegate/SKILL.md"
+"README.md" = "opencode_delegate/README.md"
+"README.zh-CN.md" = "opencode_delegate/README.zh-CN.md"
+"LICENSE" = "opencode_delegate/LICENSE"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/pyproject.toml",
+    "/mcp_server.py",
+    "/mcp_probe.py",
+    "/scripts/delegate.py",
+    "/scripts/runtime.py",
+    "/scripts/oc_admin.py",
+    "/bridge/package.json",
+    "/bridge/tui.ts",
+    "/references/operations.md",
+    "/SKILL.md",
+    "/README.md",
+    "/README.zh-CN.md",
+    "/LICENSE",
+]
