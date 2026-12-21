@@ -203,13 +203,13 @@ class TitlePrefixTest(unittest.TestCase):
             self.assertEqual(delegate.resolve_title_prefix(), "custom:")
 
     def test_antigravity_env_detection(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_") and not k.startswith("AGY_") and k != "OC_DELEGATE_LABEL"}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "AGY_", "CODEX_")) and k != "OC_DELEGATE_LABEL"}
         env["ANTIGRAVITY_AGENT"] = "1"
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(delegate.resolve_title_prefix(), "agy:")
 
     def test_codex_env_detection(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_") and not k.startswith("AGY_") and k != "OC_DELEGATE_LABEL"}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "AGY_", "CODEX_")) and k != "OC_DELEGATE_LABEL"}
         env["CODEX_HOME"] = "/tmp/codex"
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(delegate.resolve_title_prefix(), "codex-delegate:")

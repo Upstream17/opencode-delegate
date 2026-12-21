@@ -9,7 +9,7 @@ Give your MCP agent a local [OpenCode](https://opencode.ai) worker. Your agent c
 [![License](https://img.shields.io/badge/license-MIT-497db5)](LICENSE)
 · [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Tools](#mcp-tools)
 
-![A new test task opens beside the README tab. A flowing border and AI CONTROL timer appear above the OpenCode input box.](assets/opencode-delegate.gif)
+![A new test task opens beside the README tab. A flowing border and AI CONTROL timer appear above the OpenCode input box.](https://raw.githubusercontent.com/Upstream17/opencode-delegate/main/assets/opencode-delegate.gif)
 
 *Press **Alt+T** to take over the active session. This edited OpenCode recording uses sample tab names and prompts.*
 

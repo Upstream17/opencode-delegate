@@ -9,7 +9,7 @@
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-497db5)](LICENSE)
 · [English](README.md) · [快速开始](#快速开始) · [工具列表](#mcp-工具)
 
-![OpenCode 在 README 标签页旁打开测试任务，流光边框和 AI CONTROL 计时器亮起，下方保留模型输入框。](assets/opencode-delegate.gif)
+![OpenCode 在 README 标签页旁打开测试任务，流光边框和 AI CONTROL 计时器亮起，下方保留模型输入框。](https://raw.githubusercontent.com/Upstream17/opencode-delegate/main/assets/opencode-delegate.gif)
 
 *按 **Alt+T** 即可接手当前会话。画面剪自 OpenCode 实录，标签名和提示词已替换为示例。*
 

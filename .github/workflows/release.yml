@@ -1,0 +1,79 @@
+name: Release
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check release tag
+        if: github.event_name == 'release'
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+      - name: Build and verify packages
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+          python -m pip install --no-deps dist/*.whl
+          python -c "from importlib.metadata import distribution; assert any(e.group == 'gui_scripts' and e.name == 'opencode-delegate' for e in distribution('opencode-delegate').entry_points)"
+          echo '{"jsonrpc":"2.0","id":1,"method":"ping"}' | opencode-delegate | python -c "import json,sys; assert json.load(sys.stdin)['result'] == {}"
+          mkdir npm-dist
+          npm pack --ignore-scripts --pack-destination npm-dist
+          python -B tests/verify_package.py npm-dist/*.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist
+          path: npm-dist/
+
+  pypi:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  npm:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: npm-dist/
+      - run: npm publish ./npm-dist/*.tgz --access public --ignore-scripts

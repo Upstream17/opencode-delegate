@@ -1,6 +1,6 @@
 {
   "name": "opencode-delegate",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Delegate bounded tasks from any MCP client to a local OpenCode worker, so premium model quota is spent on scoping and review instead of execution.",
   "license": "MIT",
   "author": "Upstream17",

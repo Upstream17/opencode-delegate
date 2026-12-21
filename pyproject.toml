@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opencode-delegate"
-version = "0.4.1"
+version = "0.4.2"
 description = "Delegate bounded tasks from any MCP client to a local OpenCode worker, so premium model quota is spent on scoping and review instead of execution."
 readme = "README.md"
 license = { text = "MIT" }
@@ -26,8 +26,11 @@ Homepage = "https://github.com/Upstream17/opencode-delegate"
 Repository = "https://github.com/Upstream17/opencode-delegate"
 
 [project.scripts]
-opencode-delegate = "opencode_delegate.mcp_server:main"
 opencode-delegate-admin = "opencode_delegate.scripts.oc_admin:main"
+
+[project.gui-scripts]
+# Keep the Windows stdio bridge and its Python worker console-free.
+opencode-delegate = "opencode_delegate.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 bypass-selection = true

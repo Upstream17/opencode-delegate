@@ -12,7 +12,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import runtime
 
-SERVER_VERSION = '0.4.1'
+SERVER_VERSION = '0.4.2'
 PROTOCOL_VERSION = '2024-11-05'
 SUPPORTED_PROTOCOLS = ('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')
 INSTRUCTIONS = ('Delegate one bounded task per new session. run/continue/recover return executor acceptance, '

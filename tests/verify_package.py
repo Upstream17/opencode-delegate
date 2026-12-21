@@ -31,5 +31,5 @@ with tempfile.TemporaryDirectory() as folder:
         input=json.dumps(message) + '\n', capture_output=True, encoding='utf-8', env=env, timeout=20)
     assert proc.returncode == 0, proc.stderr
     reply = json.loads(proc.stdout)
-    assert reply['result']['serverInfo']['version'] == '0.4.1'
+    assert reply['result']['serverInfo']['version'] == json.loads((ROOT / 'package.json').read_text())['version']
     print('PASS: exact npm file allowlist, no caches/state, extracted package handshake')
