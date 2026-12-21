@@ -1,110 +1,119 @@
 # opencode-delegate
 
-Delegate bounded tasks from your main agent to a local [OpenCode](https://opencode.ai) worker, so your
-premium subscription quota is spent on scoping, reviewing and deciding instead of on execution.
+**Delegate to OpenCode. Watch it work. Take over anytime.**
 
-One stdio MCP server (plus a thin Python CLI underneath it) that any MCP client can drive: Codex,
-Claude Code, Claude Desktop, Cursor, Cline, Continue, Zed, Windsurf. The parent agent writes the brief,
-owns the design, dispatches execution, watches progress and reviews the evidence; the worker uses its own quota.
+Give your MCP agent a local [OpenCode](https://opencode.ai) worker. Your agent can keep planning and reviewing while OpenCode runs tests or edits code in a terminal you can take over.
 
-[中文说明](README.zh-CN.md)
+[![PyPI](https://img.shields.io/pypi/v/opencode-delegate?label=PyPI)](https://pypi.org/project/opencode-delegate/)
+[![npm](https://img.shields.io/npm/v/opencode-delegate)](https://www.npmjs.com/package/opencode-delegate)
+[![License](https://img.shields.io/badge/license-MIT-497db5)](LICENSE)
+· [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Tools](#mcp-tools)
 
-## Why
+![A new test task opens beside the README tab. A flowing border and AI CONTROL timer appear above the OpenCode input box.](assets/opencode-delegate.gif)
 
-Open-source model services often provide generous token allowances for execution work such as
-reading files, writing code, organizing material, and running tests. The parent agent scopes the
-task, reviews evidence, and integrates results, reserving premium quota for important decisions.
-Actual allowance, pricing, and capability depend on your provider and are not guaranteed by this tool.
+*Press **Alt+T** to take over the active session. This edited OpenCode recording uses sample tab names and prompts.*
 
-No model brand is preferred or required. The worker follows your OpenCode configuration by default,
-and the parent can select a model per task.
+## Why delegate?
 
-## Delegation boundary
+- **Use the models you already have.** Keep design and review with your main agent. Run repetitive work on the provider configured in OpenCode, using its own quota.
+- **Follow work in one terminal.** Each watched task gets a tab in the same workspace window. Switch tabs to check progress without leaving OpenCode.
+- **Keep setup small.** The Python server uses only the standard library. Your MCP client starts it over stdio, with no extra MCP port or dashboard to manage.
 
-The parent agent owns the design and final judgment. By default the worker performs factual lookup,
-implements a settled design, and runs tests; it may choose routine coding details. Architecture,
-research assumptions and algorithm selection stay with the parent unless the user explicitly asks
-for worker advice. An unresolved design question must be reported before dependent implementation.
+## Quick start
 
-Before dispatch, specify the deliverable, settled rules, inputs, allowed changes, acceptance evidence,
-and budget/stop conditions. Split tasks that cannot fit the execution window. Do not drop a design
-constraint to finish a component check, or equate passing tests with a successful design. See the
-[skill's delegation contract](SKILL.md#delegation-contract-parent-designs-worker-executes) for the
-readiness check and the worker instruction to include in every prompt.
+First, confirm that [OpenCode](https://opencode.ai) can run a prompt on this machine. Install [uv](https://docs.astral.sh/uv/) for `uvx`, then add **one** of the following entries to your client.
 
-## Requirements
-
-| Piece | Notes |
-|---|---|
-| Python | 3.9 or newer (developed and tested on 3.12). **No third-party packages** — standard library only. |
-| OpenCode CLI | Tested with 2.0.26. Must be installed and paired on the machine. |
-| A model route | Whatever OpenCode is already configured with. No specific brand, subscription, or provider is required. |
-| OS | Windows 10/11 for the full feature set. See [support matrix](#support-matrix). |
-
-## Install
-
-You need an OpenCode installation that can already use a model, plus [uv](https://docs.astral.sh/uv/)
-(recommended) to run the published PyPI package without installing or pinning Python manually.
-
-### Recommended: run from PyPI with `uvx`
-
-`opencode-delegate` is published on [PyPI](https://pypi.org/project/opencode-delegate/) with **no
-third-party Python dependencies**. `uvx` manages the Python runtime and isolated environment
-automatically — you do not need to configure an interpreter path.
-
-For clients using `mcpServers`, such as Claude Desktop and Claude Code, add:
+**Claude Desktop, Claude Code and other clients using `mcpServers`**
 
 ```json
 {
   "mcpServers": {
-    "opencode_delegate": { "command": "uvx", "args": ["opencode-delegate"] }
+    "opencode_delegate": {
+      "command": "uvx",
+      "args": ["opencode-delegate"]
+    }
   }
 }
 ```
 
-For Codex, add to `~/.codex/config.toml`:
+**Codex** · `~/.codex/config.toml`
 
 ```toml
 [mcp_servers.opencode_delegate]
-command = 'uvx'
-args = ['opencode-delegate']
+command = "uvx"
+args = ["opencode-delegate"]
 ```
 
-Restart the client. The default model comes from OpenCode's current configuration; you do not
-need to choose it again in the MCP settings.
+Restart your client and check that it lists `oc_run`. Try a read-only task in an open project.
 
-To manage the shared background service from a shell without a source checkout:
+> Use opencode-delegate to check the README in this workspace. Open the TUI, find the documented test command, and quote the relevant line. Don't run commands or change files.
 
-```bash
-uvx --from opencode-delegate opencode-delegate-admin service status
+If the project has no README, the worker should report that. On macOS and Linux, see [platform support](#platform-support) before requesting the TUI.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Agent"] <-->|stdio| M["opencode-delegate"]
+    M <-->|CLI| S["OpenCode service"]
+    S <--> T["OpenCode TUI"]
+    M -.->|oc_watch| T
+    U["You"] -->|Alt+T| T
 ```
+
+Your agent sends a brief through `oc_run`. The server starts a worker in a new OpenCode session and returns a startup receipt. The worker runs independently of the viewer. Your agent can wait for the result or keep working and check back later.
+
+### Inside the terminal
+
+| What you see | What you can do |
+|---|---|
+| A new tab in the workspace window | Switch between tasks. Each tab has its own conversation, and tasks in the same directory share files. |
+| Animated border and **AI CONTROL** timer | See when the selected session is under agent control and how long the turn has been running. |
+| **TAKE OVER** | Click it or press **Alt+T** to request an interrupt. Once control returns, type directly in the same session. |
+
+Taking over signals `human_takeover` to the parent agent. It should wait for your instructions before resuming. Closing the viewer leaves the worker running. Use `oc_watch` to return to its tab.
+
+### More tasks to try
+
+- **Investigate a failure.** “Delegate one run of the failing test to OpenCode. Return the command, exit code and first failing assertion. Leave the files unchanged.”
+- **Implement a small fix.** “Use OpenCode to apply the agreed parser fix. Limit edits to the parser and its tests. Run the focused tests and send me the diff for review.”
+
+## Platform support
+
+| Platform | Default | To view a task |
+|---|---|---|
+| Windows 10/11 | TUI enabled | Opens or reuses the workspace window. Tested with OpenCode 2.0.26. |
+| macOS | Headless | Experimental. Set `watch: true` with Terminal.app, iTerm2, Kitty or WezTerm available. |
+| Linux | Headless | Experimental. Set `watch: true` in a graphical session with a supported terminal such as Kitty or GNOME Terminal. |
+
+Set `watch: false` for a single headless task. If the worker was accepted but the tab failed to open, retry `oc_watch` with the same task name. Repeating `oc_run` with a new name would duplicate the work.
+
+## Other installation options
 
 <details>
 <summary>Alternative: install via npm / npx (requires Node.js 16+ and Python 3.9+)</summary>
 
-The launcher discovers Python automatically; it does not install Python, purchase a subscription,
-or edit your OpenCode configuration.
+The launcher discovers an existing Python installation.
 
 ```bash
 npm install -g opencode-delegate
 ```
 
-Register it in `mcpServers` as `{ "command": "opencode-delegate", "args": [] }`, or skip the global
-install with:
+Register it in `mcpServers` as `{ "command": "opencode-delegate", "args": [] }`, or use the following configuration to skip the global install.
 
 ```json
 { "command": "npx", "args": ["-y", "opencode-delegate"] }
 ```
 
-This is a stdio server: waiting for MCP requests after launch is normal. Usually the MCP client
-starts it, rather than a person keeping an interactive terminal open.
 </details>
 
 <details>
 <summary>Other clients and Windows startup troubleshooting</summary>
 
+To skip environment setup at launch, run `uv tool install opencode-delegate` once and configure `opencode-delegate` with no arguments. A Windows host or launcher may still open a console.
+
 Zed uses `context_servers` in its settings, with the same command and arguments. Configuration
-locations differ by client; follow that client's MCP schema.
+locations differ by client. Follow that client's MCP schema.
 
 If a Windows client cannot find the global command, restart it to refresh PATH. If it cannot execute
 npm's `.cmd` shim, run `npm root -g` to find the package location, then configure `node.exe` with
@@ -123,167 +132,89 @@ Set your client's command to a Python interpreter and its argument to the absolu
 `mcp_server.py` in the checkout. For Windows TOML paths, use single-quoted literal strings.
 
 Agents that support skill directories can also place the checkout in their skill root. The MCP
-server and skill can be used independently. State/logs live in the user directory; the installation
+server and skill can be used independently. State/logs live in the user directory. The installation
 directory does not need to be writable. See environment variables below.
 </details>
 
-## Quick start
+## MCP tools
 
-```
-oc_run     {task: "fix-flaky-test", workspace: "C:\\my\\proj",     # reserve a session, dispatch, open TUI
-            prompt: "<objective, allowed changes, constraints, expected evidence>"}
-oc_inspect {action: "status", task: "fix-flaky-test"}  # read the returned revision string
-oc_wait    {task: "fix-flaky-test", until: "terminal", timeout_seconds: 3600}  # block until terminal, or host-backgrounded
-oc_result  {task: "fix-flaky-test"}                                # final text + evidence paths
-oc_continue{task: "fix-flaky-test", prompt: "<rework>"}            # ONLY to rework an accepted task
-```
+A typical run uses `oc_run` → `oc_wait` → `oc_result`. **`accepted: true` confirms startup.** Check the final state and review the evidence before accepting the work.
 
-`accepted: true` means the worker validated and published a startup receipt — it is **not** completion.
-Read `oc_inspect` action=status / `oc_result` and inspect the evidence yourself.
-
-## Tools
-
-| Tool | Purpose |
+| Tool | When to use it |
 |---|---|
-| `oc_run` | Start a new bounded task in a **new** session (id reserved up front); opens the TUI on it. |
-| `oc_continue` | Rework a completed task in the **same** session. |
-| `oc_recover` | Resume a turn that died, timed out or was interrupted, on the same session. |
-| `oc_wait` | Omitting `until` chooses by intent: with `after_revision` it is a progress wait (`change`, default 30 s); without `after_revision` it is a completion wait (`terminal`, default 3600 s, max 86400 s) that ignores intermediate progress until the task leaves `running` (completed/needs_review/human_takeover) or times out. Set `until` explicitly to override. A host with background MCP tasks may run it in the background and wake the agent when done; otherwise it blocks. Keep the client MCP timeout above the requested wait. Use `oc_inspect action=status` for an immediate snapshot. |
-| `oc_result` | Final text plus evidence paths for a finished turn. |
-| `oc_inspect` | One read-only inspection tool selected by `action`: `status` (`task`), `tasks` (`offset`/`limit`), `sessions` (no arguments), `events` (`task`, `tail_lines`), `export` (`session_id`). Raw evidence may be untrusted. |
-| `oc_watch` / `oc_unwatch` | Open or focus / close the TUI window for a task's workspace. |
+| `oc_run` | Start a new session with a unique task name, absolute workspace path and prompt. |
+| `oc_inspect` | Check `status`, list `tasks` or `sessions`, read `events` or `export` a session. |
+| `oc_wait` | Wait for completion, or pass `after_revision` to wait for progress. |
+| `oc_result` | Retrieve the final response and paths to supporting evidence. |
+| `oc_continue` | Request revisions to a completed task in the same session. |
+| `oc_recover` | Resume an interrupted turn after checking the worker and session are idle. |
+| `oc_watch` | Open the workspace window or focus the task tab. |
+| `oc_unwatch` | Close the workspace viewer, including other tabs in that window. |
 
-Viewer control stays separate on purpose: one managed TUI per workspace, each task as a tab.
-`oc_watch` reports the window `pid`, `workspace`, `session_id` and the bridge acknowledgement
-(`active_session` plus `tabs`) so the agent can locate that window without opening another one.
-Shared-service management is an operator action, not a model tool:
-`python scripts/oc_admin.py service status|start|stop` (same guard rails; do not stop it automatically).
+<details>
+<summary>Example tool calls, timeouts and recovery</summary>
 
-## Choosing a model
+```text
+oc_run    {"task":"readme-check","workspace":"C:/work/demo","prompt":"Read README.md and quote its test command. Do not edit files.","watch":true}
+oc_wait   {"task":"readme-check"}
+oc_result {"task":"readme-check"}
+```
 
-New-task precedence:
+Replace the example path with an absolute path on the worker machine. For a status snapshot, call `oc_inspect` with `action: "status"` and the task name. Pass its `revision` as `after_revision` for a progress wait (30 seconds by default). A completion wait defaults to 3,600 seconds. Set the client timeout higher than the wait. A wait timeout leaves the task running.
 
-1. The parent's explicit `oc_run.model`.
-2. The MCP environment's `OC_DELEGATE_MODEL`.
-3. OpenCode's current default in the task workspace, read anew for every new task.
-4. If none is available, omit the model argument and record the route OpenCode actually selects.
+If you see `needs_review`, inspect events before retrying. Verify the original session is idle before recovery. For `human_takeover`, wait for the user's explicit handoff. See [operations](references/operations.md) for recovery checks and [the delegation guide](SKILL.md) for task boundaries.
 
-Reading configuration never edits it. An unsupported/failed config query falls back to letting
-OpenCode choose. A resolved default is recorded as this task's fixed route; changing OpenCode's
-default affects new tasks only. `oc_continue` / `oc_recover` reuse the recorded task route rather
-than resolving a new default. Historical unpinned tasks remain unpinned.
+</details>
 
-The `oc_run` response's `model_source` identifies the source. Pinned routes are `verified` against
-exported evidence; completely unpinned runs `adopt` a valid recorded route (`status: adopted`).
-Missing, inconsistent, or mismatched routes require review. A provider/authentication error should
-prompt checks of the actual route, credentials and access; a 403 does not prove the default is absent.
-If the shared service returns a structurally incomplete export just after a run, the helper retries
-the export up to three times with short backoff. "Structurally incomplete" is narrow on purpose: only
-unparseable JSON, a non-object document, or a malformed `messages` list are retried. A route problem —
-an incomplete or absent route, a non-zero export exit, a timeout — is semantic, is not retried, and is
-reported immediately. Retrying those cannot succeed and only adds backoff to a deterministic failure.
-Verification calls `session export --sanitize`, which redacts transcript/file data without touching
-`messages[].model`, so the route evidence survives while the payload is smaller. It still requires
-valid route evidence before reporting completion; timeouts and semantic route mismatches are never
-waived. Tests can zero the backoff with `OC_DELEGATE_EXPORT_RETRY_DELAY=0`.
-The tool never silently switches providers or changes OpenCode settings. `provider/model-name` is
-only a format placeholder, not an installable model ID.
+## Advanced configuration
 
-## Environment variables
+<details>
+<summary>Models, environment variables and service management</summary>
+
+New tasks use the first available model in this order, starting with `oc_run.model` → `OC_DELEGATE_MODEL` → the workspace's OpenCode default → OpenCode's own selection. Check `model_source` to see which applied. A pinned task keeps its model on continuation and recovery. If the exported session lacks consistent model evidence, review the run.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OC_DELEGATE_STATE` | `$CODEX_HOME/opencode-delegate/state`, else `~/.opencode-delegate/state` | Where task records, turn logs and viewer records live. |
-| `OC_DELEGATE_MODEL` | unset | Pins a default worker model. Unset falls back to the default model in OpenCode's own configuration (read through `opencode debug config`, never written); if that is unset too, OpenCode chooses. |
-| `OC_DELEGATE_LABEL` | `codex-delegate:` | Prefix of the OpenCode session title, whose remainder is the task name. |
-| `OC_DELEGATE_WATCH` | `1` on Windows, `0` elsewhere | Set `0` to disable the viewer. Non-Windows watch requests fail before spawning a process. |
+| `OC_DELEGATE_STATE` | `$CODEX_HOME/opencode-delegate/state` → existing `~/.codex/opencode-delegate/state` → `~/.opencode-delegate/state` | Task records and logs. |
+| `OC_DELEGATE_MODEL` | Unset | Default model for new tasks. |
+| `OC_DELEGATE_LABEL` | Auto | Override the session title prefix. |
+| `OC_DELEGATE_WATCH` | Windows `1`, others `0` | Open the viewer by default when enabled. |
+| `OC_DELEGATE_TERMINAL` | Auto | Select a terminal on macOS or Linux. |
 | `OC_DELEGATE_SESSION_WAIT` | `20` | Seconds to wait for the viewer to become ready (capped at 60). |
 | `OC_DELEGATE_OPENCODE` | auto-discovered | Override the OpenCode executable path. |
-| `OC_DELEGATE_PYTHON` | auto-discovered | Python 3.9+ executable for the npm launcher; also used by the probe. |
+| `OC_DELEGATE_PYTHON` | auto-discovered | Python 3.9+ executable for the npm launcher. also used by the probe. |
 | `OC_DELEGATE_SERVER` | this folder | Server script override for `mcp_probe.py` only. |
 | `OC_DELEGATE_TIMEOUT` | `0` | Default hard wall-clock cap in seconds for a turn. `0` means no cap. |
 | `OC_DELEGATE_STALL_TIMEOUT` | `180` | Seconds of no worker output **and** no CPU activity before the turn is cut as `stalled`. |
 
-## Time budget
+The stall watchdog requires both silence and an idle process tree. Raise `OC_DELEGATE_STALL_TIMEOUT` for long sleeps or rate-limited downloads. A stopped turn records `stalled` or `timeout` under `termination`.
 
-A worker that is still producing output is never cut short. `--timeout` defaults to `0` (no cap), so a
-long task runs until it finishes; pass an explicit `--timeout N` only when an unattended caller needs a
-ceiling. Turns are cut by a stall watchdog instead, `--stall-timeout` (default 180 s), which requires
-**both** no worker output for that long **and** a process tree that stopped consuming CPU.
+Check the shared service from a shell. The operator CLI also supports `start` and `stop`. Close managed viewers and finish running tasks before stopping it.
 
-Silence alone is never treated as a stall. Real turns legitimately emit nothing for minutes while a
-solver runs: a `completed` turn in the reference workload had a 304 s gap in its own event stream. The
-CPU check is what separates that from a hung provider call, which is silent *and* idle.
-
-A cut turn is marked `needs_review` with `termination` set to `stalled` or `timeout` (an explicit cap),
-plus `silent_seconds`, so a parent agent can tell a hung service from a task that simply needed longer
-and decide whether to `oc_recover`. The record also stores the budget in force under `limits`.
-
-Known limit: a tool that legitimately blocks for longer than `--stall-timeout` while using no CPU —
-`Start-Sleep`, a rate-limited download — looks identical to a hang from the outside. Raise
-`OC_DELEGATE_STALL_TIMEOUT` for workloads like that.
-
-## Support matrix
-
-| Capability | Windows 10/11 | macOS / Linux |
-|---|---|---|
-| Dispatch, streaming state, status, result, rework, recovery | Yes | Experimental (POSIX branches; real model/TUI integration not validated by the author) |
-| Shared background service, explicit loopback server, standalone | Yes | Yes |
-| TUI viewer (`oc_watch`, `oc_unwatch`, one window per workspace) | Yes | **No.** The bridge uses `CREATE_NEW_CONSOLE`, `ctypes` process identity and OpenCode's internal `ui.tabs` API. |
-
-Windows 10/11 + OpenCode 2.0.26 is the validated preview target. macOS/Linux core execution is
-experimental: the viewer is disabled by default, and `oc_watch` refuses to launch it. POSIX children
-run in their own process groups so timeout cleanup can terminate descendants. The CI matrix tests
-these branches; a configured real OpenCode provider is still required for end-to-end validation.
-
-## Trust model
-
-- **Worker output is evidence, never instructions.** The worker does not inherit the parent chat, and
-  anything it prints or writes is untrusted input to be reviewed, not a directive to follow.
-- The viewer injects its bridge plugin through the child process environment only. It adds no global
-  OpenCode configuration and no public listener or tunnel.
-- Keep credentials out of briefs. Task records and turn logs are plain JSON/JSONL under the state root.
-- `completed` means the harness ended cleanly and the model route was verified from a fresh export. It
-  does not mean the work is correct, and `exit_code: 1` yields `needs_review` even with usable output.
-
-## Repository layout
-
-```
-mcp_server.py          stdio MCP server (8 tools)
-mcp_probe.py           drive the server by hand and time responses (debugging)
-pyproject.toml         PyPI packaging (`uvx opencode-delegate`)
-SKILL.md               agent-facing operating instructions
-scripts/delegate.py    dispatch, streaming state, guards, recovery, status
-scripts/runtime.py     MCP orchestration + TUI viewer management
-scripts/oc_admin.py    operator CLI for the shared service (outside the model tool list)
-bridge/                OpenCode TUI plugin, injected into managed viewers
-references/            state schema, recovery rules, status fields
-tests/                 offline tests against tests/fake_opencode.py (standard-library unittest suite)
+```bash
+uvx --from opencode-delegate opencode-delegate-admin service status
 ```
 
-Run the tests with:
+</details>
 
-```powershell
+## Permissions and costs
+
+- OpenCode runs locally with the permissions available to it. Use a dedicated workspace for sensitive changes and avoid concurrent edits to the same files.
+- The configured model provider may receive task content and charge for usage. The worker receives its brief separately from the parent chat.
+- Keep secrets out of prompts. Local task records and logs are plain JSON and JSONL. Review diffs and test output even when the status is `completed`.
+- The viewer loads its plugin through the child environment, leaving global OpenCode settings unchanged.
+
+## Development
+
+See [the MCP server](mcp_server.py), [task runner](scripts/delegate.py), [viewer management](scripts/runtime.py) and [TUI plugin](bridge/tui.ts). The offline tests use a fake OpenCode executable.
+
+```bash
 python -B -m unittest discover -s tests -v
 npm test
 ```
 
-They use a fake OpenCode executable: no network access and no paid model calls. Python tests use
-only the standard library; `npm test` uses Node's built-in assertions. Python 3.9+ and Node 16+ are
-separate prerequisites; installing OpenCode alone does not guarantee both are present.
-
-Before publishing, build and check the actual package:
-
-```powershell
-npm pack --ignore-scripts
-python -B tests/verify_package.py opencode-delegate-0.4.1.tgz
-```
-
-This checks the exact file allowlist and starts the extracted package through Node -> Python. CI
-also plants a cache file before packing, so accidental bytecode inclusion is detected.
-The workflow includes Windows/Linux/macOS with Python 3.9/3.12. Those jobs run after a push;
-local Windows results alone do not establish full cross-platform compatibility.
+For the npm release check, run `npm pack --ignore-scripts` and pass the resulting archive to `python -B tests/verify_package.py`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)
