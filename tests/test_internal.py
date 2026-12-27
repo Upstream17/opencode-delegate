@@ -16,6 +16,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import delegate  # noqa: E402
+import processes
+import service
+import storage
+import viewer
 
 
 class FakeProcess:
@@ -60,41 +64,41 @@ class InternalTest(unittest.TestCase):
                     raise PermissionError('sharing violation')
                 return replace(source, target)
             with mock.patch.object(Path, 'replace', transient):
-                delegate.write_json(path, {'event_count':8})
+                storage.write_json(path, {'event_count':8})
             self.assertEqual(__import__('json').loads(path.read_text())['event_count'], 8)
             self.assertEqual(len(calls), 2)
             self.assertEqual(list(Path(folder).glob('*.tmp')), [])
 
     def test_pid_alive_self_and_dead(self):
-        self.assertTrue(delegate.pid_alive(os.getpid()))
+        self.assertTrue(processes.pid_alive(os.getpid()))
         process = subprocess.Popen([sys.executable, "-c", "pass"])
         process.wait()
-        self.assertFalse(delegate.pid_alive(process.pid))
-        self.assertFalse(delegate.pid_alive(None))
-        self.assertFalse(delegate.pid_alive(0))
+        self.assertFalse(processes.pid_alive(process.pid))
+        self.assertFalse(processes.pid_alive(None))
+        self.assertFalse(processes.pid_alive(0))
 
     def test_validate_server_accepts_loopback(self):
-        self.assertEqual(delegate.validate_server("http://127.0.0.1:49374"), "http://127.0.0.1:49374")
-        self.assertEqual(delegate.validate_server("http://localhost:8080/"), "http://localhost:8080")
-        self.assertEqual(delegate.validate_server("https://127.0.0.1"), "https://127.0.0.1")
+        self.assertEqual(service.validate_server("http://127.0.0.1:49374"), "http://127.0.0.1:49374")
+        self.assertEqual(service.validate_server("http://localhost:8080/"), "http://localhost:8080")
+        self.assertEqual(service.validate_server("https://127.0.0.1"), "https://127.0.0.1")
 
     def test_validate_server_rejects_bad_urls(self):
         for url in ("http://127.0.0.1:49374/path", "http://127.0.0.1:49374/?x=1",
                     "http://127.0.0.1:49374/#frag", "http://user:pass@127.0.0.1:49374",
                     "http://example.com:80", "ftp://127.0.0.1:1", "http://127.0.0.1:99999"):
             with self.assertRaises(ValueError, msg=url):
-                delegate.validate_server(url)
+                service.validate_server(url)
 
     def test_validate_backend(self):
-        self.assertEqual(delegate.validate_backend(None), {"kind": "standalone", "server": None})
-        self.assertEqual(delegate.validate_backend({"kind": "server", "server": "http://127.0.0.1:1"}),
+        self.assertEqual(service.validate_backend(None), {"kind": "standalone", "server": None})
+        self.assertEqual(service.validate_backend({"kind": "server", "server": "http://127.0.0.1:1"}),
                          {"kind": "server", "server": "http://127.0.0.1:1"})
         with self.assertRaises(ValueError):
-            delegate.validate_backend({"kind": "bogus"})
+            service.validate_backend({"kind": "bogus"})
         with self.assertRaises(ValueError):
-            delegate.validate_backend({"kind": "server", "server": "http://example.com"})
+            service.validate_backend({"kind": "server", "server": "http://example.com"})
         with self.assertRaises(ValueError):
-            delegate.validate_backend({"kind": "server", "server": None})
+            service.validate_backend({"kind": "server", "server": None})
 
     def test_reader_callback_failure_is_surfaced(self):
         def failing(_line):
@@ -103,7 +107,7 @@ class InternalTest(unittest.TestCase):
         runner = delegate.StreamRunner(["x"], ".", 5, lambda pid: None, failing,
                                        lambda line: None, lambda elapsed: None)
         with mock.patch.object(delegate.subprocess, "Popen", lambda *a, **k: FakeProcess(out_lines=['{"a":1}\n'])):
-            with mock.patch.object(delegate, "kill_tree") as kill:
+            with mock.patch.object(processes, "kill_tree") as kill:
                 with self.assertRaises(RuntimeError) as caught:
                     runner.run()
         self.assertIn("callback boom", str(caught.exception))
@@ -116,7 +120,7 @@ class InternalTest(unittest.TestCase):
         runner = delegate.StreamRunner(["x"], ".", 5, lambda pid: None, lambda line: None,
                                        lambda line: None, failing_tick)
         with mock.patch.object(delegate.subprocess, "Popen", lambda *a, **k: HangingProcess()):
-            with mock.patch.object(delegate, "kill_tree") as kill:
+            with mock.patch.object(processes, "kill_tree") as kill:
                 with self.assertRaises(RuntimeError) as caught:
                     runner.run()
         self.assertIn("tick boom", str(caught.exception))
@@ -129,7 +133,7 @@ class InternalTest(unittest.TestCase):
         runner = delegate.StreamRunner(["x"], ".", 5, failing_start, lambda line: None,
                                        lambda line: None, lambda elapsed: None)
         with mock.patch.object(delegate.subprocess, "Popen", lambda *a, **k: HangingProcess()):
-            with mock.patch.object(delegate, "kill_tree") as kill:
+            with mock.patch.object(processes, "kill_tree") as kill:
                 with self.assertRaises(RuntimeError) as caught:
                     runner.run()
         self.assertIn("start boom", str(caught.exception))
@@ -143,7 +147,7 @@ class InternalTest(unittest.TestCase):
                                        lambda line: None, lambda elapsed: None)
         with mock.patch.object(delegate.subprocess, "Popen",
                                lambda *a, **k: HangingProcess(out_lines=['{"a":1}\n'])):
-            with mock.patch.object(delegate, "kill_tree") as kill:
+            with mock.patch.object(processes, "kill_tree") as kill:
                 with self.assertRaises(RuntimeError) as caught:
                     runner.run()
         self.assertIn("reader boom", str(caught.exception))
@@ -195,24 +199,41 @@ class ToolSchemaTest(unittest.TestCase):
                     self.assertIn(name, props, "required key missing from properties")
 
 
-class TitlePrefixTest(unittest.TestCase):
-    """Test dynamic resolution of session title prefix across host environments."""
+class HostTest(unittest.TestCase):
+    def test_client_variants_and_unrelated_names(self):
+        with mock.patch.dict(os.environ, {"CODEX_HOME": "/inherited"}, clear=True):
+            for client, expected in [
+                ("Google.Antigravity-Desktop-v2", ("agy:", "Antigravity")),
+                ("vendor_DSH_mcp_client", ("dsh:", "DeepSeek Harness")),
+                ("deepseek-harness-desktop", ("dsh:", "DeepSeek Harness")),
+                ("MCP/Z-Code.desktop", ("zcode:", "ZCode")),
+                ("Moonshot.KimiCode-client", ("kimi:", "Kimi Code")),
+                ("kimi-cli", ("kimi:", "Kimi Code")),
+                ("NousResearch/Hermes-Agent-v2", ("hermes:", "Hermes Agent")),
+                ("hermes-mcp", ("hermes:", "Hermes Agent")),
+                ("anthropic.claude_code/v3", ("cc:", "Claude Code")),
+                ("docker-access", ("agent:", "Agent")),
+                ("headshot-client", ("agent:", "Agent")),
+                ("deepseek-v4-flash", ("agent:", "Agent")),
+                ("codex-to-opencode", ("agent:", "Agent")),
+            ]:
+                with self.subTest(client=client):
+                    self.assertEqual(delegate.resolve_host(client), expected)
 
-    def test_explicit_env_override(self):
-        with mock.patch.dict(os.environ, {"OC_DELEGATE_LABEL": "custom:"}):
-            self.assertEqual(delegate.resolve_title_prefix(), "custom:")
-
-    def test_antigravity_env_detection(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "AGY_", "CODEX_")) and k != "OC_DELEGATE_LABEL"}
-        env["ANTIGRAVITY_AGENT"] = "1"
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(delegate.resolve_title_prefix(), "agy:")
-
-    def test_codex_env_detection(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "AGY_", "CODEX_")) and k != "OC_DELEGATE_LABEL"}
-        env["CODEX_HOME"] = "/tmp/codex"
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(delegate.resolve_title_prefix(), "codex-delegate:")
+    def test_host_names_and_precedence(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for client, prefix in [("codex_cli_rs", "codex:"), ("Antigravity", "agy:"),
+                                   ("DeepSeek Harness", "dsh:"), ("MiniMax-Code", "mmc:"),
+                                   ("Claude Code", "cc:"), ("Gemini CLI", "gemini:"),
+                                   ("OpenCode", "oc:"), ("unknown", "agent:")]:
+                self.assertEqual(delegate.resolve_host(client)[0], prefix)
+            os.environ["CODEX_HOME"] = "/tmp/codex"
+            self.assertEqual(delegate.resolve_host(), ("codex:", "Codex"))
+            self.assertEqual(delegate.resolve_host("antigravity-client"), ("agy:", "Antigravity"))
+            self.assertEqual(delegate.resolve_host("dsh-mcp-client"), ("dsh:", "DeepSeek Harness"))
+            self.assertEqual(delegate.resolve_host("dsh"), ("dsh:", "DeepSeek Harness"))
+            os.environ["OC_DELEGATE_LABEL"] = "custom:"
+            self.assertEqual(delegate.resolve_host("dsh"), ("custom:", "custom"))
 
 
 class ManagedServiceLifecycleTest(unittest.TestCase):
@@ -233,20 +254,20 @@ class ManagedServiceLifecycleTest(unittest.TestCase):
                 calls.append(cmd)
                 return 0, "", "", False
 
-            with mock.patch.object(delegate, "service_disabled", return_value=True), \
-                 mock.patch.object(delegate, "read_live_service", side_effect=[None, live_info, live_info, live_info]), \
-                 mock.patch.object(delegate, "run_blocking", side_effect=fake_run_blocking):
+            with mock.patch.object(service, "service_disabled", return_value=True), \
+                 mock.patch.object(service, "read_live_service", side_effect=[None, live_info, live_info, live_info]), \
+                 mock.patch.object(processes, "run_blocking", side_effect=fake_run_blocking):
                 # 1. Auto-starts service and writes marker without password
-                got = delegate.ensure_managed_service(["opencode.exe"], state_dir, tmp)
-                self.assertEqual(got, live_info)
+                with service.connect(["opencode.exe"], state_dir, tmp, {"kind": "service"}) as got:
+                    self.assertEqual(got, live_info)
                 self.assertEqual(calls, [["opencode.exe", "service", "start"]])
-                marker = json.loads(delegate.managed_service_marker(state_dir).read_text(encoding="utf-8"))
+                marker = json.loads(service.managed_service_marker(state_dir).read_text(encoding="utf-8"))
                 self.assertEqual(marker["url"], "http://127.0.0.1:4910")
                 self.assertNotIn("password", marker)
 
                 # 2. Live viewer blocks auto-stop
                 (watch_dir / "w.json").write_text(json.dumps({"pid": live_pid}), encoding="utf-8")
-                self.assertFalse(delegate.maybe_stop_managed_service(["opencode.exe"], state_dir))
+                self.assertFalse(service.maybe_stop_managed_service(["opencode.exe"], state_dir))
                 self.assertEqual(len(calls), 1)
 
                 # 3. Dead stale task + dead viewer allows auto-stop
@@ -255,21 +276,90 @@ class ManagedServiceLifecycleTest(unittest.TestCase):
                     json.dumps({"task": "stale", "status": "running", "wrapper_pid": dead_pid, "child_pid": dead_pid}),
                     encoding="utf-8",
                 )
-                self.assertTrue(delegate.maybe_stop_managed_service(["opencode.exe"], state_dir))
+                self.assertTrue(service.maybe_stop_managed_service(["opencode.exe"], state_dir))
                 self.assertEqual(calls[-1], ["opencode.exe", "service", "stop"])
-                self.assertFalse(delegate.managed_service_marker(state_dir).exists())
+                self.assertFalse(service.managed_service_marker(state_dir).exists())
 
-    def test_oc_service_stop_refuses_when_viewer_window_is_open(self):
+    def test_admin_stop_refuses_when_viewer_window_is_open(self):
         import json
-        import runtime
+
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
             watch_dir = state_dir / "watch"
             watch_dir.mkdir()
             (watch_dir / "w.json").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
-            with mock.patch.object(runtime, "STATE_ROOT", state_dir):
-                with self.assertRaisesRegex(RuntimeError, "open TUI viewer window"):
-                    runtime.call_tool("oc_service", {"action": "stop"})
+            with self.assertRaisesRegex(RuntimeError, "open TUI viewer window"):
+                service.control("stop", state_dir)
+
+    @mock.patch.object(service, "service_disabled", return_value=True)
+    def test_external_and_replaced_services_are_preserved(self, disabled):
+        live = {"pid": 42, "url": "http://localhost:1234"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(service, "read_live_service", return_value=live), \
+             mock.patch.object(processes, "process_identity", return_value={"pid": 42}), \
+             mock.patch.object(processes, "run_blocking") as run:
+            root = Path(tmp)
+            marker = service.managed_service_marker(root)
+            with service.connect(["opencode"], root, tmp, {"kind": "service"}) as got:
+                self.assertEqual(got, live)
+            self.assertFalse(marker.exists())
+            for owner in (live, dict(live, pid=1, identity={"pid": 1}),
+                          dict(live, url="http://localhost:1235", identity={"pid": 42}),
+                          dict(live, identity={"pid": 42, "created": "old"})):
+                storage.write_json(marker, owner)
+                self.assertFalse(service.maybe_stop_managed_service(["opencode"], root))
+            run.assert_not_called()
+
+    @mock.patch.object(service, "service_disabled", return_value=True)
+    def test_failed_stop_retains_ownership_and_active_worker_blocks_both_paths(self, disabled):
+        live = {"pid": 42, "url": "http://localhost:1234"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(service, "read_live_service", return_value=live), \
+             mock.patch.object(processes, "process_identity", return_value={"pid": 42}), \
+             mock.patch.object(processes, "run_blocking") as run:
+            root = Path(tmp)
+            marker = service.managed_service_marker(root)
+            marker.parent.mkdir()
+            storage.write_json(marker, dict(live, identity={"pid": 42}))
+            for failure in [(1, "", "failed", False), (0, "", "", True)]:
+                run.return_value = failure
+                self.assertFalse(service.maybe_stop_managed_service(["opencode"], root))
+                self.assertTrue(marker.exists())
+            self.assertEqual(run.call_count, 2)
+            storage.write_json(root / "active.json", dict(task="active", status="running", wrapper_pid=os.getpid()))
+            self.assertFalse(service.maybe_stop_managed_service(["opencode"], root))
+            with self.assertRaisesRegex(RuntimeError, "running delegated task"):
+                service.control("stop", root)
+            self.assertEqual(run.call_count, 2)
+
+
+class DispatchReceiptTest(unittest.TestCase):
+    def test_failure_after_consumed_receipt_preserves_original_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "dispatch"
+            folder.mkdir()
+            receipt = folder / "startup.json"
+            prompt = folder / "prompt.txt"
+            prompt.write_text("hello", encoding="utf-8")
+            args = ["run", "--task", "one", "--state-dir", tmp, "--workspace", tmp,
+                    "--opencode", __file__, "--prompt-file", str(prompt), "--standalone",
+                    "--startup-file", str(receipt), "--dispatch-id", "id"]
+
+            def fail(*unused):
+                self.assertTrue(storage.read_json(receipt)["accepted"])
+                receipt.unlink()
+                prompt.unlink()
+                folder.rmdir()
+                raise RuntimeError("executor failed")
+
+            with mock.patch.object(delegate, "execute_turn", side_effect=fail):
+                with self.assertRaisesRegex(RuntimeError, "executor failed"):
+                    delegate.main(args)
+            state = storage.read_json(root / "one.json")
+            self.assertEqual(state["status"], "needs_review")
+            self.assertEqual(state["error"], "executor failed")
+            self.assertFalse(folder.exists())
 
 
 class HumanTakeoverAndPortabilityTest(unittest.TestCase):
@@ -289,9 +379,8 @@ class HumanTakeoverAndPortabilityTest(unittest.TestCase):
             ws.mkdir()
 
             sid = "ses_TakeoverTest123456"
-            bdir = delegate.bridge_dir(state_dir, ws)
+            bdir = storage.bridge_dir(state_dir, ws)
             marker = bdir / f"delegation-{sid}.json"
-            takeover = bdir / f"takeover-{sid}.json"
 
             # Fake worker that ignores extra CLI args and sleeps until killed.
             fake_worker = root / "fake_worker.py"
@@ -310,7 +399,7 @@ class HumanTakeoverAndPortabilityTest(unittest.TestCase):
                 "model": "test/model",
                 "workspace": str(ws),
             }
-            store = delegate.StateStore(state_dir / "takeover-unit.json", record)
+            store = storage.StateStore(state_dir / "takeover-unit.json", record)
             args = argparse.Namespace(
                 action="run",
                 task="takeover-unit",
@@ -330,7 +419,12 @@ class HumanTakeoverAndPortabilityTest(unittest.TestCase):
                 for _ in range(80):
                     if marker.exists():
                         observed_marker.update(json.loads(marker.read_text(encoding="utf-8")))
-                        takeover.write_text(json.dumps({"session_id": sid, "requested_at": 1}), encoding="utf-8")
+                        turn = observed_marker["turn_id"]
+                        takeover = bdir / f"takeover-{sid}-{turn}.json"
+                        storage.write_json(takeover, {"turn_id": turn, "state": "pending"})
+                        time.sleep(.7)
+                        if marker.exists():
+                            storage.write_json(takeover, {"turn_id": turn, "state": "confirmed"})
                         return
                     time.sleep(0.05)
 
@@ -348,7 +442,7 @@ class HumanTakeoverAndPortabilityTest(unittest.TestCase):
             self.assertEqual(observed_marker.get("session_id"), sid)
             self.assertTrue(observed_marker.get("active"))
             self.assertFalse(marker.exists())
-            self.assertFalse(takeover.exists())
+            self.assertFalse(list(bdir.glob("takeover-*.json")))
             final = json.loads((state_dir / "takeover-unit.json").read_text(encoding="utf-8"))
             self.assertEqual(final["status"], "human_takeover")
             self.assertTrue(final["needs_review"])
@@ -365,32 +459,31 @@ class HumanTakeoverAndPortabilityTest(unittest.TestCase):
             home_bin.write_text("", encoding="utf-8")
 
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg), "XDG_STATE_HOME": str(st), "APPDATA": str(root / "empty")}):
-                self.assertEqual(delegate._opencode_config_service_path(), cfg / "opencode" / "service.json")
-                self.assertEqual(delegate._opencode_state_service_path(), st / "opencode" / "service.json")
+                self.assertEqual(service._opencode_config_service_path(), cfg / "opencode" / "service.json")
+                self.assertEqual(service._opencode_state_service_path(), st / "opencode" / "service.json")
                 with mock.patch("shutil.which", return_value=None), mock.patch("pathlib.Path.home", return_value=root):
-                    self.assertEqual(delegate.command_prefix(None), [str(home_bin)])
+                    self.assertEqual(service.command_prefix(None), [str(home_bin)])
 
 
 class CrossPlatformViewerLauncherTest(unittest.TestCase):
     """Test macOS/Linux/Windows terminal launcher detection, command building, and readiness handoff."""
 
     def test_detect_terminal_launcher_across_platforms(self):
-        import runtime
         # Windows
-        self.assertEqual(runtime.detect_terminal_launcher(platform="win32")["kind"], "windows_console")
+        self.assertEqual(viewer.detect_terminal_launcher(platform="win32")["kind"], "windows_console")
 
         # Linux headless (no DISPLAY / WAYLAND_DISPLAY) -> None
-        self.assertIsNone(runtime.detect_terminal_launcher(platform="linux", env={}, which=lambda x: f"/usr/bin/{x}"))
+        self.assertIsNone(viewer.detect_terminal_launcher(platform="linux", env={}, which=lambda x: f"/usr/bin/{x}"))
 
         # Linux desktop picks first modern terminal, and honors OC_DELEGATE_TERMINAL override
-        got = runtime.detect_terminal_launcher(
+        got = viewer.detect_terminal_launcher(
             platform="linux",
             env={"WAYLAND_DISPLAY": "wayland-0"},
             which=lambda x: f"/usr/bin/{x}" if x in ("gnome-terminal", "xterm") else None,
         )
         self.assertEqual(got, {"kind": "gnome_terminal", "executable": "/usr/bin/gnome-terminal"})
 
-        override = runtime.detect_terminal_launcher(
+        override = viewer.detect_terminal_launcher(
             platform="linux",
             env={"DISPLAY": ":0", "OC_DELEGATE_TERMINAL": "xterm"},
             which=lambda x: f"/usr/bin/{x}" if x in ("kitty", "xterm") else None,
@@ -398,14 +491,14 @@ class CrossPlatformViewerLauncherTest(unittest.TestCase):
         self.assertEqual(override, {"kind": "xterm", "executable": "/usr/bin/xterm"})
 
         # macOS falls back to Terminal.app / iTerm2 via osascript, or prefers direct-spawn kitty/wezterm
-        mac_kitty = runtime.detect_terminal_launcher(
+        mac_kitty = viewer.detect_terminal_launcher(
             platform="darwin",
             env={},
             which=lambda x: "/opt/homebrew/bin/kitty" if x == "kitty" else None,
         )
         self.assertEqual(mac_kitty, {"kind": "kitty", "executable": "/opt/homebrew/bin/kitty"})
 
-        mac_term = runtime.detect_terminal_launcher(
+        mac_term = viewer.detect_terminal_launcher(
             platform="darwin",
             env={"OC_DELEGATE_TERMINAL": "terminal"},
             which=lambda x: "/usr/bin/osascript" if x == "osascript" else None,
@@ -413,7 +506,6 @@ class CrossPlatformViewerLauncherTest(unittest.TestCase):
         self.assertEqual(mac_term, {"kind": "macos_terminal", "executable": "/usr/bin/osascript"})
 
     def test_build_terminal_command_direct_and_applescript(self):
-        import runtime
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ws = root / "my workspace"
@@ -430,7 +522,7 @@ class CrossPlatformViewerLauncherTest(unittest.TestCase):
             opencode_args = ["/usr/local/bin/opencode", "--server", "http://127.0.0.1:4910", "--session", "ses_1", str(ws)]
 
             # Direct-spawn Linux/macOS terminals never leak secrets on argv
-            cmd, script = runtime.build_terminal_command(
+            cmd, script = viewer.build_terminal_command(
                 {"kind": "kitty", "executable": "/usr/bin/kitty"}, opencode_args, ws, env, bridge, "tok1234567890abcdef"
             )
             self.assertIsNone(script)
@@ -438,7 +530,7 @@ class CrossPlatformViewerLauncherTest(unittest.TestCase):
             self.assertNotIn("super-secret-password", " ".join(cmd))
 
             # macOS Terminal.app uses a self-deleting helper script so password stays out of AppleScript argv
-            cmd_mac, script_mac = runtime.build_terminal_command(
+            cmd_mac, script_mac = viewer.build_terminal_command(
                 {"kind": "macos_terminal", "executable": "/usr/bin/osascript"},
                 opencode_args, ws, env, bridge, "tok1234567890abcdef",
             )
@@ -453,13 +545,13 @@ class CrossPlatformViewerLauncherTest(unittest.TestCase):
 
     def test_darwin_process_identity_and_bridge_ready_pid(self):
         import json
-        import runtime
+
         fake_ps = mock.Mock(returncode=0, stdout="Sun Dec  6 17:30:00 2026 /usr/local/bin/opencode\n")
-        with mock.patch.object(runtime.os, "name", "posix"), \
-             mock.patch.object(runtime.sys, "platform", "darwin"), \
-             mock.patch.object(delegate, "pid_alive", return_value=True), \
-             mock.patch.object(runtime.subprocess, "run", return_value=fake_ps):
-            ident = runtime.process_identity(4321)
+        with mock.patch.object(processes.os, "name", "posix"), \
+             mock.patch.object(processes.sys, "platform", "darwin"), \
+             mock.patch.object(processes, "pid_alive", return_value=True), \
+             mock.patch.object(processes.subprocess, "run", return_value=fake_ps):
+            ident = processes.process_identity(4321)
         self.assertEqual(ident, {
             "pid": 4321,
             "created": "Sun Dec 6 17:30:00 2026",
@@ -471,7 +563,7 @@ class CrossPlatformViewerLauncherTest(unittest.TestCase):
             (bridge / "ready.json").write_text(
                 json.dumps({"token": "tok-abc", "pid": os.getpid()}), encoding="utf-8"
             )
-            self.assertEqual(runtime.wait_for_bridge_ready(bridge, "tok-abc", timeout=2), os.getpid())
+            self.assertEqual(viewer.wait_for_bridge_ready(bridge, "tok-abc", timeout=2), os.getpid())
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ const vm = require('node:vm')
 const filename = path.join(__dirname, '..', 'bin', 'opencode-delegate.js')
 const source = fs.readFileSync(filename, 'utf8')
 
-function run({ platform = 'win32', env = {}, probes = [] } = {}) {
+function run({ platform = 'win32', env = {}, probes = [], args = [] } = {}) {
   const calls = []
   let error = ''
   let exitCode = null
@@ -23,7 +23,7 @@ function run({ platform = 'win32', env = {}, probes = [] } = {}) {
     }
   }
   const process = {
-    platform, env, argv: ['node', filename], on() {},
+    platform, env, argv: ['node', filename, ...args], on() {},
     exit(code) { exitCode = code; throw new Error('test-exit') },
     stderr: { write(text) { error += text } }
   }
@@ -37,6 +37,11 @@ function run({ platform = 'win32', env = {}, probes = [] } = {}) {
 }
 
 const cases = {
+  'routes admin storage separately from MCP': () => {
+    const launch = run({ args: ['admin', 'storage'] }).calls[1]
+    assert.equal(path.basename(launch.args.at(-2)), 'oc_admin.py')
+    assert.equal(launch.args.at(-1), 'storage')
+  },
   'uses hidden, bounded version probes and hidden server': () => {
     const result = run()
     const [probe, server] = result.calls

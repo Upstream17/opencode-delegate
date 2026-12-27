@@ -19,6 +19,14 @@ Give your MCP agent a local [OpenCode](https://opencode.ai) worker. Your agent c
 - **Follow work in one terminal.** Each watched task gets a tab in the same workspace window. Switch tabs to check progress without leaving OpenCode.
 - **Keep setup small.** The Python server uses only the standard library. Your MCP client starts it over stdio, with no extra MCP port or dashboard to manage.
 
+## Upgrading to 0.5.0
+
+`uvx` and `npx` use the published packages. To run this checkout before publication, configure your MCP client to run Python with the absolute path to `mcp_server.py`. Restart the MCP connection and reopen managed viewers.
+
+- For scripts using 0.4.x, read `oc_result.status`. The duplicate `state` and unused `acceptance` fields were removed. Use `oc_inspect` with `action: "status"` for diagnostic paths when available.
+- A completed task accepts follow-up questions via `oc_continue`. After Alt+T, wait for the user to hand back an idle session, then inspect it before calling `oc_recover`.
+- Use `oc_inspect` with `action: "report"` and the task name for a Markdown transcript with caller labels. Existing reports keep their original links.
+
 ## Quick start
 
 First, confirm that [OpenCode](https://opencode.ai) can run a prompt on this machine. Install [uv](https://docs.astral.sh/uv/) for `uvx`, then add **one** of the following entries to your client.
@@ -69,7 +77,7 @@ Your agent sends a brief through `oc_run`. The server starts a worker in a new O
 |---|---|
 | A new tab in the workspace window | Switch between tasks. Each tab has its own conversation, and tasks in the same directory share files. |
 | Animated border and **AI CONTROL** timer | See when the selected session is under agent control and how long the turn has been running. |
-| **TAKE OVER** | Click it or press **Alt+T** to request an interrupt. Once control returns, type directly in the same session. |
+| **STOP & TAKE OVER** | Click it or press **Alt+T** to request an interrupt. Wait for confirmation before typing. If unconfirmed, check whether the session is still running. Reopen old viewers after upgrading. |
 
 Taking over signals `human_takeover` to the parent agent. It should wait for your instructions before resuming. Closing the viewer leaves the worker running. Use `oc_watch` to return to its tab.
 
@@ -143,10 +151,10 @@ A typical run uses `oc_run` → `oc_wait` → `oc_result`. **`accepted: true` co
 | Tool | When to use it |
 |---|---|
 | `oc_run` | Start a new session with a unique task name, absolute workspace path and prompt. |
-| `oc_inspect` | Check `status`, list `tasks` or `sessions`, read `events` or `export` a session. |
+| `oc_inspect` | Check `status`, list `tasks` or `sessions`, inspect evidence or export a local report. |
 | `oc_wait` | Wait for completion, or pass `after_revision` to wait for progress. |
-| `oc_result` | Retrieve the final response and paths to supporting evidence. |
-| `oc_continue` | Request revisions to a completed task in the same session. |
+| `oc_result` | Retrieve the outcome and bounded final answer. |
+| `oc_continue` | Ask a follow-up question or request revisions in the same completed task. |
 | `oc_recover` | Resume an interrupted turn after checking the worker and session are idle. |
 | `oc_watch` | Open the workspace window or focus the task tab. |
 | `oc_unwatch` | Close the workspace viewer, including other tabs in that window. |
@@ -166,6 +174,40 @@ If you see `needs_review`, inspect events before retrying. Verify the original s
 
 </details>
 
+## Delivery, investigation and local reports
+
+Pass `include_result` to receive the final result with a terminal wait. Read `result.status` for the embedded outcome, `status.state` on the wait response, and `state` on an inspection snapshot. `oc_result` bounds the last answer at 20,000 characters and sets `text_truncated` when needed. Use `oc_inspect` for evidence.
+
+```text
+oc_wait    {"task":"fix","include_result":true}
+oc_inspect {"action":"tasks","tasks":["fix","tests"]}
+oc_inspect {"action":"changes","task":"fix"}
+oc_inspect {"action":"messages","task":"fix","role":"assistant","limit":5}
+oc_inspect {"action":"tools","task":"fix","call_id":"call_1","include_output":true}
+oc_inspect {"action":"report","task":"fix"}
+```
+
+Assign an existing Git worktree via `workspace`. Workers sharing a directory share files. The caller owns branch creation, integration and removal. Git observations compare repository state before and after a turn, list up to 500 paths and cannot attribute concurrent edits. They may be unavailable if Git or sampling fails.
+
+Use a `session_id` instead of `task` for `messages`, `tools`, raw `export` or `report`. Filter messages or tools with `query` and `turn`, page via `offset` and `limit`, and read long fields or raw JSON with `char_offset`. Tool output is opt-in. Use `oc_watch` to reopen an available session.
+
+Only `report` creates permanent Markdown under `reports/` in the state directory. Link the returned `report_path` or show the path if the client cannot open it. Default `conversation` includes all visible prompts and replies in order. Set `mode` to `answer` for just the last assistant reply. Reports omit reasoning and tool records. Credential masking is best effort. Review before sharing. Deleted native sessions may no longer be exportable.
+
+## Storage and uninstall
+
+```bash
+uvx --from opencode-delegate opencode-delegate-admin storage
+uvx --from opencode-delegate opencode-delegate-admin reports
+uvx --from opencode-delegate opencode-delegate-admin cleanup --dry-run
+uvx --from opencode-delegate opencode-delegate-admin purge --dry-run
+```
+
+Installed Python users can run `opencode-delegate-admin` directly. npm users can run `npx -y opencode-delegate admin storage` and its siblings. Match the state environment of the MCP host.
+
+Acknowledgement releases the temporary prompt and receipt. Verified successful MCP turns retain summaries, usage and bounded replies while releasing event streams and empty logs. Abnormal runs retain diagnostics. Native history cannot reconstruct every process event. No scheduled expiry.
+
+Use `storage` for usage and `reports` to open the folder. Run `cleanup` without `--dry-run` to remove recognized verified scratch files and legacy logs. `purge --yes` also removes inactive task records and diagnostics, losing lookup by task name. Only add `--include-reports` to delete generated reports. Active or possibly running tasks, unknown files and coordination locks may remain. Uninstalling or unregistering the MCP server leaves local state in place. Manage it before uninstalling. Neither command removes OpenCode databases or worktrees.
+
 ## Advanced configuration
 
 <details>
@@ -177,7 +219,7 @@ New tasks use the first available model in this order, starting with `oc_run.mod
 |---|---|---|
 | `OC_DELEGATE_STATE` | `$CODEX_HOME/opencode-delegate/state` → existing `~/.codex/opencode-delegate/state` → `~/.opencode-delegate/state` | Task records and logs. |
 | `OC_DELEGATE_MODEL` | Unset | Default model for new tasks. |
-| `OC_DELEGATE_LABEL` | Auto | Override the session title prefix. |
+| `OC_DELEGATE_LABEL` | Auto | Override the automatic title prefix and report name for the caller. |
 | `OC_DELEGATE_WATCH` | Windows `1`, others `0` | Open the viewer by default when enabled. |
 | `OC_DELEGATE_TERMINAL` | Auto | Select a terminal on macOS or Linux. |
 | `OC_DELEGATE_SESSION_WAIT` | `20` | Seconds to wait for the viewer to become ready (capped at 60). |
@@ -188,6 +230,10 @@ New tasks use the first available model in this order, starting with `oc_run.mod
 | `OC_DELEGATE_STALL_TIMEOUT` | `180` | Seconds of no worker output **and** no CPU activity before the turn is cut as `stalled`. |
 
 The stall watchdog requires both silence and an idle process tree. Raise `OC_DELEGATE_STALL_TIMEOUT` for long sleeps or rate-limited downloads. A stopped turn records `stalled` or `timeout` under `termination`.
+
+With `service.disabled=true`, the helper reuses any existing service. Automatic shutdown requires a matching address and process identity for a service started by the helper, with no active shared tasks or managed viewers.
+
+New tabs use a client prefix such as `codex:` or `cc:`. The MCP handshake supplies the client name. Full brand names can include separators and surrounding text. Short aliases match whole tokens. ZCode, Kimi Code and Hermes Agent use `zcode:`, `kimi:` and `hermes:`. Unknown or ambiguous names use `agent:`. Environment hints apply only when the name is absent. Task reports match streamed reply IDs to label the corresponding prompts. Other prompts, older records and exports by session ID alone use `User`. Labels describe message origin and cannot authenticate a caller.
 
 Check the shared service from a shell. The operator CLI also supports `start` and `stop`. Close managed viewers and finish running tasks before stopping it.
 
@@ -206,7 +252,9 @@ uvx --from opencode-delegate opencode-delegate-admin service status
 
 ## Development
 
-See [the MCP server](mcp_server.py), [task runner](scripts/delegate.py), [viewer management](scripts/runtime.py) and [TUI plugin](bridge/tui.ts). The offline tests use a fake OpenCode executable.
+Use Git and Node.js 24 for the offline suite.
+
+See [the MCP server](mcp_server.py), [task runner](scripts/delegate.py), [dispatch](scripts/runtime.py), [viewer management](scripts/viewer.py) and [TUI plugin](bridge/tui.ts). The offline tests use a fake OpenCode executable.
 
 ```bash
 python -B -m unittest discover -s tests -v

@@ -3,6 +3,7 @@ import { readFile, writeFile, rename, mkdir } from "node:fs/promises"
 import path from "node:path"
 
 interface DelegationInfo {
+  turn_id: string
   session_id: string
   task?: string
   title?: string
@@ -66,7 +67,7 @@ export default Plugin.define({
     let lastID = ""
     let lastHeartbeat = 0
     let activeDelegation: DelegationInfo | null = null
-    const takenOverAt = new Map<string, number>()
+    const confirmedTurns = new Map<string, string>()
 
     const normalize = (value: string) => {
       const resolved = path.resolve(value)
@@ -113,34 +114,60 @@ export default Plugin.define({
     let keyListener: ((key: any) => void) | null = null
     let resizeListener: (() => void) | null = null
 
+    const takingOver = new Set<string>()
+
     async function triggerTakeover() {
       const info = activeDelegation
-      const sid = info?.session_id ?? activeSession()
-      if (!sid || !info) return
-      const prev = takenOverAt.get(sid)
-      if (prev !== undefined && (info.started_at_ms ?? 0) <= prev) return
-      takenOverAt.set(sid, Math.max(Date.now(), info.started_at_ms ?? 0))
-      activeDelegation = null
-      setOverlayVisible(false)
+      const sid = info?.session_id
+      if (!info || !sid || sid !== activeSession() || takingOver.has(sid)) return
+      if (confirmedTurns.get(sid) === info.turn_id) return
+      takingOver.add(sid)
+      const name = `takeover-${sid}-${info.turn_id}.json`
+      const mark = (state: string) => atomic(name, { session_id: sid, turn_id: info.turn_id, state })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let pending = false
+      let confirmed = false
       try {
-        await atomic(`takeover-${sid}.json`, {
-          session_id: sid,
-          task: info.task ?? null,
-          requested_at: Date.now(),
-        })
+        const session = context.client?.session
+        const interrupt = session?.interrupt ?? session?.abort
+        if (!info.turn_id || typeof interrupt !== "function") throw new Error("Interrupt unavailable")
+        await mark("pending")
+        pending = true
+        const current = JSON.parse(await readFile(path.join(directory!, `delegation-${sid}.json`), "utf8"))
+        if (current.turn_id !== info.turn_id || sid !== activeSession()) throw new Error("Turn changed")
+        const reply: any = await Promise.race([
+          interrupt.call(session, { sessionID: sid }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Interrupt timed out")), 10000)
+          }),
+        ])
+        // OpenCode 2.x interrupt returns { interrupted }. Older abort returns a boolean.
+        const data = reply?.data ?? reply
+        if (reply?.error || reply?.response?.ok === false || !(data === true || data?.interrupted === true)) {
+          throw new Error("Interrupt not acknowledged")
+        }
+        await mark("confirmed")
+        confirmed = true
       } catch (error) {
-        console.error("codex.delegate.bridge takeover write:", String(error))
+        if (pending) await mark("failed").catch(() => {})
+        console.error("codex.delegate.bridge takeover:", String(error))
+      } finally {
+        clearTimeout(timer)
+        takingOver.delete(sid)
       }
-      try {
-        await context.client?.session?.interrupt?.({ sessionID: sid })
-      } catch (error) {
-        console.error("codex.delegate.bridge interrupt:", String(error))
+      if (confirmed) {
+        confirmedTurns.set(sid, info.turn_id)
+        if (activeDelegation?.turn_id === info.turn_id) {
+          activeDelegation = null
+          setOverlayVisible(false)
+        }
       }
       try {
         context.ui?.toast?.show?.({
-          title: "Human Takeover",
-          message: "AI control released. You can now send instructions directly in this window.",
-          variant: "success",
+          title: confirmed ? "Human Takeover" : "Takeover unconfirmed",
+          message: confirmed ? `Interrupt acknowledged for ${info.task ?? sid}.`
+                             : "AI may still be running. Check the session before retrying.",
+          variant: confirmed ? "success" : "error",
           duration: 5000,
         })
       } catch {}
@@ -209,8 +236,8 @@ export default Plugin.define({
         const [w, _h, topY, bottomY] = frameBounds()
         const elapsed = formatElapsed(activeDelegation.started_at_ms)
         const statusSeg = ` * AI CONTROL ${elapsed} `
-        const buttonSeg = " [ TAKE OVER Alt+T ] "
-        const fullText = w >= 58 ? statusSeg + buttonSeg : " * AI [ TAKE OVER Alt+T ] "
+        const buttonSeg = " [ STOP & TAKE OVER Alt+T ] "
+        const fullText = w >= 58 ? statusSeg + buttonSeg : " [ STOP & TAKE OVER Alt+T ] "
         syncOverlayGeometry(fullText.length)
 
         const transparent = core.RGBA.fromInts(0, 0, 0, 0)
@@ -376,17 +403,7 @@ export default Plugin.define({
       try {
         const raw = await readFile(path.join(directory!, `delegation-${sid}.json`), "utf8")
         const info: DelegationInfo = JSON.parse(raw)
-        const takenAt = takenOverAt.get(sid)
-        if (takenAt !== undefined) {
-          if ((info.started_at_ms ?? 0) <= takenAt) {
-            activeDelegation = null
-            setOverlayVisible(false)
-            return
-          }
-          // A newer AI turn started after the previous human takeover.
-          takenOverAt.delete(sid)
-        }
-        if (info.active && info.session_id === sid && pidAlive(info.pid)) {
+        if (info.active && info.session_id === sid && info.turn_id !== confirmedTurns.get(sid) && pidAlive(info.pid)) {
           activeDelegation = info
           setOverlayVisible(true)
           return
@@ -406,7 +423,7 @@ export default Plugin.define({
         await refreshDelegationState()
         if (Date.now() - lastHeartbeat >= 2000) {
           await atomic("ready.json", {
-            token, pid: process.pid, workspace, version: 1,
+            token, pid: process.pid, workspace, version: 2,
             active_session: activeSession(), tabs: context.ui.tabs.list(), heartbeat_at: Date.now(),
             overlay: { ready: overlayReady, visible: overlayVisible, frames: overlayFrames, error: overlayError },
           })
@@ -424,21 +441,7 @@ export default Plugin.define({
           if (currentLocation?.directory && normalize(currentLocation.directory) !== normalize(workspace!)) {
             throw new Error("Viewer moved to another workspace; request rejected")
           }
-          if (request.action === "close_tab") {
-            context.ui.tabs.close(request.session_id)
-            for (let i = 0; i < 30 && !stopped; i++) {
-              if (!context.ui.tabs.list().some((tab: any) => tab.sessionID === request.session_id)) break
-              await new Promise((resolve) => setTimeout(resolve, 50))
-            }
-            const closed = !context.ui.tabs.list().some((tab: any) => tab.sessionID === request.session_id)
-            await atomic("reply.json", {
-              id: request.id, token, pid: process.pid, ok: closed,
-              closed, active_session: activeSession(), tabs: context.ui.tabs.list(),
-            })
-            return
-          }
           if (request.action && request.action !== "select_tab") throw new Error("Unknown bridge action")
-          takenOverAt.delete(request.session_id)
           await context.data.session.sync(request.session_id)
           if (!context.data.session.get(request.session_id)) throw new Error("Session not available in viewer")
           if (context.ui.tabs.enabled()) context.ui.tabs.focus(request.session_id)

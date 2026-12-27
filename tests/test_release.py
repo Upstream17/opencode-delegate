@@ -1,7 +1,6 @@
 """Release regressions, including a real Node -> Python stdio handshake; no model calls."""
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -9,28 +8,31 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 import delegate
-import runtime
+import processes
+import storage
+import viewer
 
 
 class ReleaseTest(unittest.TestCase):
     def test_unsupported_viewer_never_spawns_or_reads_task(self):
-        with mock.patch.object(runtime, 'VIEWER_SUPPORTED', False), \
-             mock.patch.object(runtime, 'read_state') as read, \
-             mock.patch.object(runtime.subprocess, 'Popen') as spawn:
+        with mock.patch.object(viewer, 'VIEWER_SUPPORTED', False), \
+             mock.patch.object(storage, 'read_state') as read, \
+             mock.patch.object(viewer.subprocess, 'Popen') as spawn:
             with self.assertRaisesRegex(RuntimeError, 'not available on this platform'):
-                runtime.watch('nonexistent-task')
+                viewer.watch('nonexistent-task')
         read.assert_not_called()
         spawn.assert_not_called()
 
     def test_headless_posix_disables_viewer_even_with_env_opt_in(self):
-        code = ('import sys; sys.path.insert(0,sys.argv[1]); import runtime; '
-                'assert runtime.WATCH_DEFAULT is (sys.platform == "win32")')
-        env = {k: v for k, v in runtime.child_env().items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'OC_DELEGATE_TERMINAL')}
+        code = ('import sys; sys.path.insert(0,sys.argv[1]); import viewer; '
+                'assert viewer.WATCH_DEFAULT is (sys.platform == "win32")')
+        env = {k: v for k, v in processes.child_env().items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'OC_DELEGATE_TERMINAL')}
         env['OC_DELEGATE_WATCH'] = '1'
         if sys.platform == 'darwin':
             env['OC_DELEGATE_TERMINAL'] = '__nonexistent_terminal_for_test__'
@@ -41,7 +43,7 @@ class ReleaseTest(unittest.TestCase):
     def test_missing_route_identity_is_unverifiable(self):
         for route in ({}, {'variant': 'default'}, {'providerID': 'p', 'id': ''},
                       {'providerID': None, 'id': 'm'}, 'invalid', {'providerID': ' ', 'id': 'm'}):
-            with self.subTest(route=route), mock.patch.object(delegate, 'run_blocking',
+            with self.subTest(route=route), mock.patch.object(processes, 'run_blocking',
                 return_value=(0, json.dumps({'messages': [{'model': route}]}), '', False)):
                 verification, model = delegate.verify_model(['fake'], {'kind': 'service'}, 'ses_fake', str(ROOT), None)
                 self.assertEqual(verification['status'], 'unverifiable')
@@ -55,7 +57,7 @@ class ReleaseTest(unittest.TestCase):
         """
         for route in ({}, {'providerID': 'p', 'id': ''}, 'invalid'):
             with self.subTest(route=route), \
-                 mock.patch.object(delegate, 'run_blocking',
+                 mock.patch.object(processes, 'run_blocking',
                     return_value=(0, json.dumps({'messages': [{'model': route}]}), '', False)) as run, \
                  mock.patch.object(delegate, 'time') as clock:
                 verification, _ = delegate.verify_model(['fake'], {'kind': 'service'},
@@ -68,11 +70,11 @@ class ReleaseTest(unittest.TestCase):
     def test_posix_kill_targets_only_owned_process_group(self):
         proc = mock.Mock(pid=999999)
         proc._delegate_process_group = True
-        with mock.patch.object(delegate, 'os') as system, \
-             mock.patch.object(delegate.signal, 'SIGKILL', 9, create=True):
+        with mock.patch.object(processes, 'os') as system, \
+             mock.patch.object(processes.signal, 'SIGKILL', 9, create=True):
             system.name = 'posix'
-            delegate.kill_tree(proc)
-            system.killpg.assert_called_once_with(proc.pid, delegate.signal.SIGKILL)
+            processes.kill_tree(proc)
+            system.killpg.assert_called_once_with(proc.pid, processes.signal.SIGKILL)
         proc.kill.assert_not_called()
 
     @unittest.skipIf(os.name == 'nt', 'POSIX process group integration; run by Linux/macOS CI')
@@ -81,7 +83,7 @@ class ReleaseTest(unittest.TestCase):
             marker = Path(folder) / 'unexpected-child-output'
             child_code = 'import time,pathlib;time.sleep(1.5);pathlib.Path(' + repr(str(marker)) + ').write_text("alive")'
             parent_code = 'import subprocess,sys,time;subprocess.Popen([sys.executable,"-c",' + repr(child_code) + ']);time.sleep(10)'
-            code, _, _, timed_out = delegate.run_blocking([sys.executable, '-c', parent_code], folder, .4)
+            code, _, _, timed_out = processes.run_blocking([sys.executable, '-c', parent_code], folder, .4)
             self.assertTrue(timed_out)
             self.assertEqual(code, -1)
             time.sleep(1.7)
@@ -112,7 +114,7 @@ class ReleaseTest(unittest.TestCase):
             {'jsonrpc': '2.0', 'id': 3, 'method': 'ping'}]
         proc = subprocess.run(['node', str(ROOT / 'bin/opencode-delegate.js')],
             input=''.join(json.dumps(message) + '\n' for message in messages),
-            env=runtime.child_env() | {'OC_DELEGATE_PYTHON': sys.executable},
+            env=processes.child_env() | {'OC_DELEGATE_PYTHON': sys.executable},
             capture_output=True, encoding='utf-8', timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         replies = [json.loads(line) for line in proc.stdout.splitlines()]

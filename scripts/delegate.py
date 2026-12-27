@@ -1,69 +1,64 @@
-"""Streaming OpenCode delegation with durable local task state and a read-only status action.
-
-The helper runs the installed OpenCode CLI as an external worker, persists stdout JSONL and
-stderr incrementally, keeps an atomic task state file (publishing an observed session id, activity,
-heartbeat and PIDs while the worker runs), and verifies the recorded model route from a fresh
-session export. A clean process exit plus fresh model verification is harness completion only;
-parent acceptance is tracked separately and always starts as ``pending``.
-"""
+"""Streaming task executor and model verification."""
 from __future__ import annotations
 
 import argparse
-import datetime
-import hashlib
-import ipaddress
 import json
 import os
 import re
 import secrets
-import signal
-import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlparse
+
+import processes
+import service
+import storage
+import workspace as git_workspace
 
 # Recommended route (very large quota, 1M-token context, accepts images). Never applied
 # implicitly: an omitted --model means "run on whichever model OpenCode's own configuration
 # selects", and the turn verification then adopts the route the session actually used.
 RECOMMENDED_MODEL = "opencode-go/deepseek-v4.1-flash"
-# Stable, greppable session label. Any session — including a later worker looking for context —
-# can map a task name to its OpenCode session with `session list | grep <prefix><task>`.
-# Dynamically resolves host: Antigravity -> "agy:", Codex -> "codex-delegate:",
-# or overridden explicitly via OC_DELEGATE_LABEL.
-def resolve_title_prefix() -> str:
+
+
+# Tab prefix and report name. A client may add vendor, transport or version text.
+HOSTS = {
+    "codex": "Codex",
+    "agy": "Antigravity",
+    "dsh": "DeepSeek Harness",
+    "mmc": "MiniMax Code",
+    "cc": "Claude Code",
+    "gemini": "Gemini CLI",
+    "oc": "OpenCode",
+    "zcode": "ZCode",
+    "kimi": "Kimi Code",
+    "hermes": "Hermes Agent",
+}
+
+
+def resolve_host(client=""):
     override = os.environ.get("OC_DELEGATE_LABEL")
     if override:
-        return override
-    for k in os.environ:
-        if k.startswith("ANTIGRAVITY_") or k.startswith("AGY_"):
-            return "agy:"
-        if k.startswith("CODEX_"):
-            return "codex-delegate:"
-    try:
-        import psutil
-        curr = psutil.Process()
-        for _ in range(6):
-            curr = curr.parent()
-            if not curr:
-                break
-            name = (curr.name() or "").lower()
-            exe = (curr.exe() or "").lower()
-            if "antigravity" in name or "antigravity" in exe or "language_server" in name:
-                return "agy:"
-            if "codex" in name or "codex" in exe:
-                return "codex-delegate:"
-    except Exception:
-        pass
-    return "codex-delegate:"
+        return override, override.rstrip(":").strip() or "Agent"
+    words = re.findall("[a-z0-9]+", client.lower())
+    if words:
+        # Match full brands across separators, but never find "oc" inside "docker".
+        name = "".join(words)
+        matches = [(short + ":", display) for short, display in HOSTS.items()
+                   if short in words or display.lower().replace(" ", "") in name]
+        return matches[0] if len(matches) == 1 else ("agent:", "Agent")
+    # Only fall back to inherited environment hints when no client identified itself.
+    if any(k.startswith(("ANTIGRAVITY_", "AGY_")) for k in os.environ):
+        return "agy:", "Antigravity"
+    if any(k.startswith("CODEX_") for k in os.environ):
+        return "codex:", "Codex"
+    return "agent:", "Agent"
 
 
-TITLE_PREFIX = resolve_title_prefix()
-TASK_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
-RESERVED_TASK = re.compile(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])")
+TITLE_PREFIX, HOST = resolve_host(os.environ.get("OC_DELEGATE_CLIENT", ""))
 HEARTBEAT_INTERVAL = 2.0
 STATUS_SUMMARY_LIMIT = 160
 FINAL_TEXT_LIMIT = 20000
@@ -85,16 +80,6 @@ try:
     MODEL_EXPORT_RETRY_DELAY = float(os.environ.get("OC_DELEGATE_EXPORT_RETRY_DELAY") or 0.5)
 except ValueError:
     MODEL_EXPORT_RETRY_DELAY = 0.5
-KNOWN_BACKENDS = ("service", "server", "standalone")
-# The worker runs detached, so it has no console to inherit. Without this flag every console
-# child (the OpenCode CLI, its short helper calls, taskkill) is handed a fresh visible console
-# window by Windows, which flashes black windows at the user for the life of each turn.
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def utc_now() -> str:
-    """Return the current UTC time as an ISO-8601 string."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
 def bound(value: object, limit: int = STATUS_SUMMARY_LIMIT) -> str:
@@ -103,542 +88,10 @@ def bound(value: object, limit: int = STATUS_SUMMARY_LIMIT) -> str:
     return text[:limit]
 
 
-def age_seconds(timestamp: Optional[str]) -> Optional[float]:
-    """Return the age of a timestamp in seconds, tolerating naive or malformed values."""
-    if not timestamp:
-        return None
-    try:
-        moment = datetime.datetime.fromisoformat(timestamp)
-    except (TypeError, ValueError):
-        return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=datetime.timezone.utc)
-    return round((datetime.datetime.now(datetime.timezone.utc) - moment).total_seconds(), 1)
-
-
-def write_json(path: Path, value: object) -> None:
-    """Atomically write JSON so readers never observe a partial state file."""
-    temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
-    try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        deadline = time.monotonic() + 2
-        while True:
-            try:
-                temporary.replace(path)
-                break
-            except PermissionError:
-                # Windows readers/antivirus may briefly deny delete sharing on the old file.
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.02)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def command_prefix(explicit: Optional[str]) -> list:
-    """Resolve the OpenCode invocation prefix; a .py path runs under the current interpreter."""
-    if explicit:
-        candidate = Path(explicit).expanduser().resolve(strict=True)
-        if candidate.suffix.lower() in (".ps1", ".cmd", ".bat"):
-            raise ValueError("Pass the actual opencode executable, not a shell shim")
-        if candidate.suffix.lower() == ".py":
-            return [sys.executable, str(candidate)]
-        return [str(candidate)]
-    candidate = shutil.which("opencode.exe" if os.name == "nt" else "opencode")
-    if candidate:
-        return [candidate]
-    if os.name == "nt":
-        for fallback in (
-            Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@opencode/cli/bin/opencode.exe",
-            Path.home() / ".opencode/bin/opencode.exe",
-        ):
-            if fallback.is_file():
-                return [str(fallback)]
-    else:
-        fallback = Path.home() / ".opencode/bin/opencode"
-        if fallback.is_file():
-            return [str(fallback)]
-    raise ValueError("OpenCode executable not found; provide --opencode with its absolute path")
-
-
-def pid_alive(pid: Optional[int]) -> bool:
-    """Return True if the process id is alive. Never signals or terminates the process."""
-    if not pid or pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    process_query_limited_information = 0x1000
-    still_active = 259
-    handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
-    if not handle:
-        return False
-    try:
-        code = wintypes.DWORD()
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-            return False
-        return code.value == still_active
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def validate_server(url: str) -> str:
-    """Validate an explicit backend URL: root-path HTTP(S) loopback only, without credentials."""
-    try:
-        parsed = urlparse(url)
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("--server URL is malformed") from exc
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("--server must use http or https")
-    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
-        raise ValueError("--server must not embed credentials")
-    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
-        raise ValueError("--server must not include a path, query or fragment")
-    if port is not None and not 1 <= port <= 65535:
-        raise ValueError("--server port is out of range")
-    host = parsed.hostname
-    if not host:
-        raise ValueError("--server must include a host")
-    if host.lower() != "localhost":
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError as exc:
-            raise ValueError("--server must point at localhost or a loopback address") from exc
-        if not address.is_loopback:
-            raise ValueError("--server must point at localhost or a loopback address")
-    return url.rstrip("/")
-
-
-def validate_backend(backend: Optional[dict]) -> dict:
-    """Validate a backend descriptor, including a server URL loaded from disk."""
-    if not backend:
-        return {"kind": "standalone", "server": None}
-    kind = backend.get("kind")
-    if kind not in KNOWN_BACKENDS:
-        raise ValueError(f"Unknown recorded backend kind: {kind!r}")
-    if kind == "server":
-        server = backend.get("server")
-        if not server:
-            raise ValueError("Recorded server backend has no URL")
-        return {"kind": "server", "server": validate_server(server)}
-    return {"kind": kind, "server": None}
-
-
-def describe_backend(backend: Optional[dict]) -> dict:
-    """Normalise a possibly legacy backend descriptor for reporting."""
-    if not backend:
-        return {"kind": "standalone", "server": None}
-    return {"kind": backend.get("kind", "standalone"), "server": backend.get("server")}
-
-
-def backend_from_args(args: argparse.Namespace) -> dict:
-    """Build the backend descriptor recorded in task state."""
-    if args.standalone:
-        return {"kind": "standalone", "server": None}
-    if args.server:
-        return {"kind": "server", "server": validate_server(args.server)}
-    return {"kind": "service", "server": None}
-
-
-def workspace_key(workspace: object) -> str:
-    return hashlib.sha256(os.path.normcase(str(Path(str(workspace)).resolve())).encode("utf-8")).hexdigest()[:24]
-
-
-def bridge_dir(state_dir: Path, workspace: object) -> Path:
-    return Path(state_dir) / "bridge" / workspace_key(workspace)
-
-
-def _opencode_config_service_path() -> Path:
-    base = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else (Path.home() / ".config")
-    return base / "opencode" / "service.json"
-
-
-def _opencode_state_service_path() -> Path:
-    base = Path(os.environ["XDG_STATE_HOME"]) if os.environ.get("XDG_STATE_HOME") else (Path.home() / ".local" / "state")
-    return base / "opencode" / "service.json"
-
-
-def is_real_opencode_prefix(prefix: list) -> bool:
-    """True when prefix invokes the real OpenCode binary rather than a Python test double."""
-    if not prefix:
-        return False
-    first = Path(str(prefix[0])).name.lower()
-    return first in ("opencode", "opencode.exe")
-
-
-def service_disabled() -> bool:
-    """True when OpenCode's user config explicitly disables the shared background service."""
-    try:
-        data = json.loads(_opencode_config_service_path().read_text(encoding="utf-8"))
-        return isinstance(data, dict) and data.get("disabled") is True
-    except (OSError, ValueError):
-        return False
-
-
-def read_live_service() -> Optional[dict]:
-    """Return {url, password, pid} when a live local OpenCode background service is recorded."""
-    try:
-        data = json.loads(_opencode_state_service_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    pid = data.get("pid")
-    url = data.get("url")
-    if not isinstance(pid, int) or not pid_alive(pid) or not isinstance(url, str) or not url.strip():
-        return None
-    try:
-        validated = validate_server(url.strip())
-    except ValueError:
-        return None
-    password = data.get("password") if isinstance(data.get("password"), str) and data.get("password") else None
-    return {"url": validated, "password": password, "pid": pid}
-
-
-def service_env(base_env: Optional[dict], password: Optional[str]) -> Optional[dict]:
-    """Attach the local service password via environment only (never argv or state files)."""
-    if not password:
-        return base_env
-    env = dict(os.environ if base_env is None else base_env)
-    env["OPENCODE_PASSWORD"] = password
-    env["OPENCODE_SERVER_PASSWORD"] = password
-    return env
-
-
-def managed_service_marker(state_dir: Path) -> Path:
-    return Path(state_dir) / "service-managed.json"
-
-
-def _acquire_service_lock(state_dir: Path, timeout: float = 10.0) -> tuple[Path, str]:
-    lock_path = Path(state_dir) / "locks" / "service-lifecycle.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return lock_path, write_lock(lock_path)
-        except FileExistsError:
-            info = read_lock(lock_path)
-            owner = info.get("pid") if info else None
-            if owner and not pid_alive(owner):
-                lock_path.unlink(missing_ok=True)
-                continue
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Timed out waiting for opencode-delegate service lifecycle lock")
-            time.sleep(0.05)
-
-
-def ensure_managed_service(prefix: list, state_dir: Path, workspace: str) -> Optional[dict]:
-    """When service.disabled=true, start/adopt the local shared service on demand for delegation."""
-    if not is_real_opencode_prefix(prefix) or not service_disabled():
-        return None
-    lock_path, token = _acquire_service_lock(state_dir)
-    try:
-        info = read_live_service()
-        if info is None:
-            code, _, _, timed_out = run_blocking(prefix + ["service", "start"], workspace, 30)
-            if code != 0 or timed_out:
-                return None
-            deadline = time.monotonic() + 5.0
-            while info is None and time.monotonic() < deadline:
-                info = read_live_service()
-                if info is None:
-                    time.sleep(0.1)
-        if info is not None:
-            write_json(managed_service_marker(state_dir), {
-                "pid": info["pid"], "url": info["url"], "updated_at": utc_now(),
-            })
-        return info
-    finally:
-        release_lock(lock_path, token)
-
-
-def has_live_delegated_activity(state_dir: Path) -> bool:
-    """True if any delegated worker or managed TUI viewer is still alive."""
-    root = Path(state_dir)
-    for path in root.glob("*.json"):
-        if path.name == "service-managed.json":
-            continue
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(state, dict) or not state.get("task"):
-            continue
-        if state.get("status") == "running" and (
-            pid_alive(state.get("wrapper_pid")) or pid_alive(state.get("child_pid"))
-        ):
-            return True
-    watch_dir = root / "watch"
-    if watch_dir.is_dir():
-        for path in watch_dir.glob("*.json"):
-            try:
-                record = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(record, dict) and pid_alive(record.get("pid")):
-                return True
-    return False
-
-
-def maybe_stop_managed_service(prefix: list, state_dir: Path) -> bool:
-    """Auto-stop the on-demand shared service once zero workers and zero viewers remain alive."""
-    if not is_real_opencode_prefix(prefix) or not service_disabled():
-        return False
-    marker = managed_service_marker(state_dir)
-    if not marker.exists():
-        return False
-    lock_path, token = _acquire_service_lock(state_dir)
-    try:
-        if not marker.exists() or has_live_delegated_activity(state_dir):
-            return False
-        if read_live_service() is not None:
-            run_blocking(prefix + ["service", "stop"], str(state_dir), 20)
-        marker.unlink(missing_ok=True)
-        return True
-    finally:
-        release_lock(lock_path, token)
-
-
-def backend_flags(backend: Optional[dict]) -> list:
-    """Return the CLI flags selecting a previously recorded backend."""
-    kind = (backend or {}).get("kind", "standalone")
-    if kind == "standalone":
-        return ["--standalone"]
-    if kind == "server":
-        return ["--server", (backend or {}).get("server", "")]
-    return []
-
-
-class StateStore:
-    """Serialise concurrent state updates to one atomic JSON file."""
-
-    def __init__(self, path: Path, record: dict):
-        self.path = path
-        self._record = record
-        self._lock = threading.Lock()
-
-    def update(self, **fields: object) -> None:
-        with self._lock:
-            self._record.update(fields)
-            self._record["updated_at"] = utc_now()
-            write_json(self.path, self._record)
-
-    def snapshot(self) -> dict:
-        with self._lock:
-            return dict(self._record)
-
-
-def kill_tree(process: subprocess.Popen) -> None:
-    """Terminate a process tree, preferring taskkill on Windows."""
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                           capture_output=True, timeout=30, creationflags=NO_WINDOW)
-        else:
-            if getattr(process, '_delegate_process_group', False):
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                process.kill()
-    except Exception:
-        try:
-            process.kill()
-        except Exception:
-            pass
-
-
-def reap(process: subprocess.Popen) -> None:
-    """Reap a child process without blocking indefinitely."""
-    try:
-        process.wait(timeout=30)
-    except Exception:
-        pass
-
-
 def join_thread(thread: threading.Thread, timeout: float = 15) -> None:
     """Join a started thread with a bounded wait."""
     if thread.ident is not None:
         thread.join(timeout)
-
-
-def _windows_tree_cpu_seconds(pid: int) -> Optional[float]:
-    """Sum CPU seconds across one Windows process tree, or None when it cannot be measured."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-    except Exception:
-        return None
-    TH32CS_SNAPPROCESS = 0x00000002
-    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
-                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
-                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
-                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
-                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
-
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snapshot or snapshot == INVALID_HANDLE_VALUE:
-            return None
-        parents: dict = {}
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-            while more:
-                parents[entry.th32ProcessID] = entry.th32ParentProcessID
-                more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        finally:
-            kernel32.CloseHandle(snapshot)
-        tree = {pid}
-        frontier = [pid]
-        while frontier:
-            current = frontier.pop()
-            for child, parent in parents.items():
-                if parent == current and child not in tree:
-                    tree.add(child)
-                    frontier.append(child)
-        total = 0.0
-        measured = False
-        for member in tree:
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, member)
-            if not handle:
-                continue
-            try:
-                created = wintypes.FILETIME()
-                exited = wintypes.FILETIME()
-                kernel = wintypes.FILETIME()
-                user = wintypes.FILETIME()
-                if kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
-                                            ctypes.byref(kernel), ctypes.byref(user)):
-                    for value in (kernel, user):
-                        total += (value.dwHighDateTime << 32 | value.dwLowDateTime) / 1e7
-                    measured = True
-            finally:
-                kernel32.CloseHandle(handle)
-        return total if measured else None
-    except Exception:
-        return None
-
-
-def _posix_tree_cpu_seconds(pid: int) -> Optional[float]:
-    """Sum CPU seconds across one Linux process tree, or None when /proc is unavailable."""
-    try:
-        ticks = float(os.sysconf("SC_CLK_TCK"))
-        names = os.listdir("/proc")
-    except (AttributeError, ValueError, OSError):
-        return None
-    parents: dict = {}
-    cputime: dict = {}
-    for name in names:
-        if not name.isdigit():
-            continue
-        try:
-            fields = Path("/proc", name, "stat").read_text(encoding="utf-8", errors="replace")
-            fields = fields.rsplit(")", 1)[1].split()
-            parents[int(name)] = int(fields[1])
-            cputime[int(name)] = (int(fields[11]) + int(fields[12])) / ticks
-        except (OSError, IndexError, ValueError):
-            continue
-    tree = {pid}
-    frontier = [pid]
-    while frontier:
-        current = frontier.pop()
-        for child, parent in parents.items():
-            if parent == current and child not in tree:
-                tree.add(child)
-                frontier.append(child)
-    measured = [member for member in tree if member in cputime]
-    if not measured:
-        return None
-    return sum(cputime[member] for member in measured)
-
-
-def _parse_ps_cputime(token: str) -> Optional[float]:
-    """Convert a ps(1) cputime token (M:SS.hh or H:MM:SS.hh) to seconds."""
-    try:
-        total = 0.0
-        for piece in token.split(":"):
-            total = total * 60.0 + float(piece)
-        return total
-    except ValueError:
-        return None
-
-
-def _ps_tree_cpu_from_output(output: str, pid: int) -> Optional[float]:
-    """Sum CPU seconds for one process tree from `ps -axo pid=,ppid=,cputime=` output."""
-    parents: dict = {}
-    cputime: dict = {}
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        try:
-            child, parent = int(parts[0]), int(parts[1])
-        except ValueError:
-            continue
-        parents[child] = parent
-        value = _parse_ps_cputime(parts[2])
-        if value is not None:
-            cputime[child] = value
-    tree = {pid}
-    frontier = [pid]
-    while frontier:
-        current = frontier.pop()
-        for child, parent in parents.items():
-            if parent == current and child not in tree:
-                tree.add(child)
-                frontier.append(child)
-    measured = [member for member in tree if member in cputime]
-    if not measured:
-        return None
-    return sum(cputime[member] for member in measured)
-
-
-def _ps_tree_cpu_seconds(pid: int) -> Optional[float]:
-    """Sum CPU seconds across a process tree using ps(1), for platforms without /proc."""
-    try:
-        completed = subprocess.run(["ps", "-axo", "pid=,ppid=,cputime="],
-                                   capture_output=True, encoding="utf-8", errors="replace",
-                                   timeout=15, creationflags=NO_WINDOW)
-    except Exception:
-        return None
-    if completed.returncode != 0:
-        return None
-    return _ps_tree_cpu_from_output(completed.stdout or "", pid)
-
-
-def tree_cpu_seconds(pid: int) -> Optional[float]:
-    """Total CPU seconds used by a process tree, or None when this platform cannot report it."""
-    if not pid or not pid_alive(pid):
-        return None
-    if os.name == "nt":
-        return _windows_tree_cpu_seconds(pid)
-    if sys.platform.startswith("linux"):
-        return _posix_tree_cpu_seconds(pid)
-    return _ps_tree_cpu_seconds(pid)
 
 
 def _env_float(name: str, fallback: float) -> float:
@@ -672,7 +125,7 @@ class StreamRunner:
         self.cwd = cwd
         self.timeout = timeout
         self.stall_timeout = stall_timeout
-        self.cpu_probe = cpu_probe or tree_cpu_seconds
+        self.cpu_probe = cpu_probe or processes.tree_cpu_seconds
         self.env = env
         self.should_abort = should_abort
         self.last_output_at = time.monotonic()
@@ -699,7 +152,7 @@ class StreamRunner:
         finally:
             try:
                 stream.close()
-            except Exception:
+            except OSError:
                 pass
 
     def _cpu_advanced(self) -> bool:
@@ -738,7 +191,7 @@ class StreamRunner:
         process = subprocess.Popen(
             self.command, cwd=self.cwd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            encoding="utf-8", errors="replace", bufsize=1, creationflags=NO_WINDOW,
+            encoding="utf-8", errors="replace", bufsize=1, creationflags=processes.NO_WINDOW,
             start_new_session=os.name != 'nt', env=self.env)
         process._delegate_process_group = os.name != 'nt'
         self.child_pid = process.pid
@@ -748,8 +201,8 @@ class StreamRunner:
         started = time.monotonic()
 
         def shutdown() -> None:
-            kill_tree(process)
-            reap(process)
+            processes.kill_tree(process)
+            processes.reap(process)
             join_thread(out_thread)
             join_thread(err_thread)
 
@@ -767,15 +220,15 @@ class StreamRunner:
                     break
                 except subprocess.TimeoutExpired:
                     if self.reader_errors:
-                        kill_tree(process)
-                        reap(process)
+                        processes.kill_tree(process)
+                        processes.reap(process)
                         break
                     if self.should_abort is not None:
                         abort_reason = self.should_abort()
                         if abort_reason:
                             termination = abort_reason
-                            kill_tree(process)
-                            reap(process)
+                            processes.kill_tree(process)
+                            processes.reap(process)
                             break
                     now = time.monotonic()
                     if now - last_tick >= HEARTBEAT_INTERVAL:
@@ -785,8 +238,8 @@ class StreamRunner:
                     if reason:
                         termination = reason
                         self.silent_seconds = now - self.last_output_at
-                        kill_tree(process)
-                        reap(process)
+                        processes.kill_tree(process)
+                        processes.reap(process)
                         break
             self.on_tick(time.monotonic() - started)
         except KeyboardInterrupt:
@@ -798,13 +251,13 @@ class StreamRunner:
         join_thread(out_thread)
         join_thread(err_thread)
         if out_thread.is_alive() or err_thread.is_alive():
-            kill_tree(process)
-            reap(process)
+            processes.kill_tree(process)
+            processes.reap(process)
             raise RuntimeError("worker stream reader did not stop; failing closed")
         if self.reader_errors:
             if process.poll() is None:
-                kill_tree(process)
-            reap(process)
+                processes.kill_tree(process)
+            processes.reap(process)
             raise RuntimeError("worker stream failed: " + "; ".join(self.reader_errors[:5]))
         return process.returncode, termination
 
@@ -858,33 +311,6 @@ def summarize_error(raw: object) -> dict:
     return {"name": type(raw).__name__, "code": None}
 
 
-def run_blocking(command: list, cwd: str, timeout: float, env: Optional[dict] = None) -> tuple:
-    """Run a short command to completion, returning (code, stdout, stderr, timed_out)."""
-    if os.name != 'nt':
-        with subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              encoding='utf-8', errors='replace', start_new_session=True, env=env) as process:
-            process._delegate_process_group = True
-            try:
-                output, error = process.communicate(timeout=timeout)
-                return process.returncode, output, error, False
-            except subprocess.TimeoutExpired:
-                kill_tree(process)
-                output, error = process.communicate()
-                return -1, output, error, True
-            except BaseException:
-                kill_tree(process)
-                process.communicate()
-                raise
-    try:
-        result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                                capture_output=True, encoding="utf-8", errors="replace",
-                                timeout=timeout, creationflags=NO_WINDOW, env=env)
-        return result.returncode, result.stdout, result.stderr, False
-    except subprocess.TimeoutExpired as expired:
-        return -1, expired.stdout or "", expired.stderr or "", True
-
-
 def verify_model(prefix: list, backend: dict, session_id: str, workspace: str,
                  requested: Optional[str], env: Optional[dict] = None) -> tuple:
     """Verify the recorded route with a fresh export; returns (verification, verified_model).
@@ -898,12 +324,12 @@ def verify_model(prefix: list, backend: dict, session_id: str, workspace: str,
     # fetched again -- so those fail fast with their original status instead of paying backoff on a
     # deterministic negative. --sanitize shrinks the payload (measured: 3376 -> 1630 bytes) without
     # touching messages[].model, which narrows the window without losing the route evidence.
-    command = prefix + ["session", "export", "--sanitize"] + backend_flags(backend) + [session_id]
+    command = prefix + ["session", "export", "--sanitize"] + service.backend_flags(backend) + [session_id]
     data = None
     failure = None
     attempts = 0
     for attempts in range(1, MODEL_EXPORT_ATTEMPTS + 1):
-        code, output, error, timed_out = run_blocking(command, workspace, 60, env=env)
+        code, output, error, timed_out = processes.run_blocking(command, workspace, 60, env=env)
         if timed_out:
             failure = ("error", "export timed out")
             break
@@ -975,81 +401,20 @@ def verify_model(prefix: list, backend: dict, session_id: str, workspace: str,
             "variant": adopted.get("variant"), "export_attempts": attempts}, adopted
 
 
-def validate_task(task: str) -> None:
-    """Reject invalid or Windows-reserved task names."""
-    if not TASK_PATTERN.fullmatch(task):
-        raise ValueError("Task must contain 1-64 letters, digits, hyphens or underscores")
-    if RESERVED_TASK.fullmatch(task):
-        raise ValueError("Task name is reserved on Windows")
-
-
-def read_lock(lock_path: Path) -> Optional[dict]:
-    """Read a lock file; returns None for empty, legacy or corrupt content."""
-    try:
-        data = json.loads(lock_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
-def write_lock(lock_path: Path) -> str:
-    """Create an exclusive lock owned by this process; returns the ownership token."""
-    token = secrets.token_hex(8)
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump({"pid": os.getpid(), "token": token, "created_at": utc_now()}, handle)
-    return token
-
-
-def release_lock(lock_path: Path, token: str) -> None:
-    """Remove the lock only when this process still owns it (never another owner's lock)."""
-    info = read_lock(lock_path)
-    if info and info.get("token") == token:
-        lock_path.unlink(missing_ok=True)
-
-
-def acquire_lock(lock_path: Path, record: Optional[dict], allow_stale: bool) -> str:
-    """Acquire an exclusive lock, optionally clearing a confirmed-dead stale lock.
-
-    A live lock owner, a live recorded child/wrapper process, or an unverifiable legacy lock all
-    fail closed. A stale lock is only removed after a compare-and-delete against the content read.
-    """
-    if lock_path.exists():
-        info = read_lock(lock_path)
-        owner = info.get("pid") if info else None
-        owner_alive = pid_alive(owner)
-        pids = [record.get("wrapper_pid"), record.get("child_pid")] if record else []
-        pids_known = any(pid is not None for pid in pids)
-        record_alive = any(pid_alive(pid) for pid in pids)
-        owner_known_dead = owner is not None and not owner_alive
-        # Adequate stale evidence: a lock record naming a dead owner, or a legacy lock whose
-        # recorded wrapper/child are known and confirmed dead. Never clear on an unknown lock.
-        stale_evidence = owner_known_dead or (info is None and pids_known)
-        confirmed_no_processes = (not owner_alive) and (not record_alive) and stale_evidence
-        if not (allow_stale and confirmed_no_processes):
-            raise ValueError("Task has an active or unverified lock; inspect before recovery")
-        current = read_lock(lock_path)
-        if lock_path.exists() and current != info:
-            raise ValueError("Lock changed while inspecting; retry")
-        lock_path.unlink(missing_ok=True)
-    try:
-        return write_lock(lock_path)
-    except FileExistsError as exc:
-        raise ValueError("Task is already running or locked; wait or inspect its state") from exc
-
-
 def summarize_turn(record: dict) -> dict:
     """Build a compact, retained summary of the finished turn."""
     return {
         "turn": record.get("turn"),
         "status": record.get("status"),
         "text": (record.get("text") or "")[:FINAL_TEXT_LIMIT],
+        "changes": record.get("changes"), "usage": record.get("usage"),
+        "dispatch_id": record.get("dispatch_id"),
+        "host": record.get("host"), "reply_id": record.get("reply_id"),
         "error": record.get("error"),
         "verified_model": record.get("verified_model"),
         "verification": record.get("verification"),
         "exit_code": record.get("exit_code"),
         "needs_review": record.get("needs_review", False),
-        "acceptance": record.get("acceptance", "pending"),
         "interrupted": record.get("interrupted", False),
         "server_session_may_be_running": record.get("server_session_may_be_running", False),
         "parse_errors": record.get("parse_errors") or [],
@@ -1063,26 +428,27 @@ def begin_turn(record: dict, turn: int) -> None:
     """Retain the previous turn's evidence, then clear every live per-turn field."""
     if record.get("turn", 0) >= 1 and any(record.get(field) for field in ("status", "text", "error")):
         record.setdefault("turns", []).append(summarize_turn(record))
-    record.update(turn=turn, started_at=utc_now(), ended_at=None, updated_at=utc_now(),
+    record.update(host=HOST, reply_id=None,
+                  changes=None, usage=None, text_truncated=False, turn=turn, started_at=storage.utc_now(), ended_at=None, updated_at=storage.utc_now(),
                   error=None, text=None, exit_code=None, verified_model=None, verification=None,
-                  needs_review=False, current_event=None, last_tool=None, heartbeat_at=utc_now(),
+                  needs_review=False, current_event=None, last_tool=None, heartbeat_at=storage.utc_now(),
                   last_event_at=None, event_count=0, stderr_bytes=0, wrapper_pid=os.getpid(),
                   child_pid=None, events_path=None, stderr_path=None, elapsed_seconds=0.0,
                   observed_session_id=None, event_errors=None, parse_errors=[],
-                  interrupted=False, server_session_may_be_running=False, acceptance="pending",
+                  interrupted=False, server_session_may_be_running=False,
                   status="running")
 
 
-def finalize(store: StateStore, status: str, **fields: object) -> dict:
+def finalize(store: storage.StateStore, status: str, **fields: object) -> dict:
     """Write a terminal turn state and return the resulting record."""
-    fields.setdefault("updated_at", utc_now())
-    fields.setdefault("ended_at", utc_now())
+    fields.setdefault("updated_at", storage.utc_now())
+    fields.setdefault("ended_at", storage.utc_now())
     fields.setdefault("needs_review", status != "completed")
     store.update(status=status, **fields)
     return store.snapshot()
 
 
-def _report(store: StateStore, message: str, exit_code: Optional[int], backend: dict, **fields: object) -> int:
+def _report(store: storage.StateStore, message: str, exit_code: Optional[int], backend: dict, **fields: object) -> int:
     """Mark a non-trusted terminal outcome, preserving evidence for parent review."""
     if backend.get("kind") in ("service", "server"):
         fields.setdefault("server_session_may_be_running", True)
@@ -1090,9 +456,10 @@ def _report(store: StateStore, message: str, exit_code: Optional[int], backend: 
     return 1
 
 
-def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, workspace: Path,
+def execute_turn(record: dict, store: storage.StateStore, args: argparse.Namespace, workspace: Path,
                  backend: dict, prefix: list, prompt: str) -> int:
     """Run one worker turn with streaming state, then verify or flag for review."""
+    before = git_workspace.snapshot(workspace)
     expected_session_id = record.get("session_id")
     events_path = Path(args.state_dir).resolve() / f"{args.task}.turn-{record['turn']}.jsonl"
     stderr_path = Path(args.state_dir).resolve() / f"{args.task}.turn-{record['turn']}.stderr.log"
@@ -1104,18 +471,20 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
     stderr_file = stderr_path.open("w", encoding="utf-8", newline="")
 
     state_root = Path(args.state_dir).resolve()
-    bridge = bridge_dir(state_root, workspace)
+    bridge = storage.bridge_dir(state_root, workspace)
     bridge.mkdir(parents=True, exist_ok=True)
     active_marker_holder: list[Optional[Path]] = [None]
     takeover_holder: list[Optional[Path]] = [None]
+    turn_id = secrets.token_hex(16)
 
     def publish_active(sid: Optional[str]) -> None:
         if not sid or active_marker_holder[0] is not None:
             return
         marker = bridge / f"delegation-{sid}.json"
-        takeover = bridge / f"takeover-{sid}.json"
+        takeover = bridge / f"takeover-{sid}-{turn_id}.json"
         takeover.unlink(missing_ok=True)
-        write_json(marker, {
+        storage.write_json(marker, {
+            "turn_id": turn_id,
             "session_id": sid,
             "task": args.task,
             "title": TITLE_PREFIX + args.task,
@@ -1126,11 +495,20 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         active_marker_holder[0] = marker
         takeover_holder[0] = takeover
 
-    def check_takeover() -> Optional[str]:
+    def takeover_state() -> Optional[str]:
         tk = takeover_holder[0]
-        if tk is not None and tk.exists():
-            return "human_takeover"
+        if tk is None:
+            return None
+        try:
+            request = storage.read_json(tk)
+        except (OSError, ValueError):
+            return None
+        if isinstance(request, dict) and request.get("turn_id") == turn_id:
+            return request.get("state")
         return None
+
+    def check_takeover() -> Optional[str]:
+        return "human_takeover" if takeover_state() == "confirmed" else None
 
     def on_stdout(line: str) -> None:
         events_file.write(line)          # IO failure here propagates as a reader error
@@ -1140,7 +518,7 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
             return
         stats["count"] += 1
         line_number = stats["count"]
-        fields = {"event_count": line_number, "last_event_at": utc_now()}
+        fields = {"event_count": line_number, "last_event_at": storage.utc_now()}
         try:
             event = json.loads(stripped)
         except json.JSONDecodeError:
@@ -1157,6 +535,9 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
                 stats["first_session"] = session_id
             stats["sessions"].add(session_id)
             fields["observed_session_id"] = session_id
+            part = event.get("part")
+            if not record.get("reply_id") and isinstance(part, dict) and part.get("messageID"):
+                fields["reply_id"] = part["messageID"]
             if expected_session_id is None and not record.get("session_id"):
                 record["session_id"] = session_id     # adopt the first id early for a new run
                 fields["session_id"] = session_id
@@ -1183,8 +564,8 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         store.update(child_pid=pid)
 
     def on_tick(elapsed: float) -> None:
-        silent = age_seconds(record.get("last_event_at"))
-        store.update(heartbeat_at=utc_now(), elapsed_seconds=round(elapsed, 1),
+        silent = storage.age_seconds(record.get("last_event_at"))
+        store.update(heartbeat_at=storage.utc_now(), elapsed_seconds=round(elapsed, 1),
                      silent_seconds=round(silent or 0.0, 1))
 
     if expected_session_id:
@@ -1192,13 +573,12 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
 
     effective_backend = backend
     run_env = None
-    if backend.get("kind") == "service":
-        managed = ensure_managed_service(prefix, state_root, str(workspace))
+    with service.connect(prefix, state_root, str(workspace), backend) as managed:
         if managed:
             effective_backend = {"kind": "server", "server": managed["url"]}
-            run_env = service_env(None, managed.get("password"))
+            run_env = service.service_env(None, managed.get("password"))
 
-    command = prefix + ["run"] + backend_flags(effective_backend) + ["--format", "json"]
+    command = prefix + ["run"] + service.backend_flags(effective_backend) + ["--format", "json"]
     if args.model:
         command += ["--model", args.model]
     if expected_session_id:
@@ -1222,13 +602,20 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
         events_file.close()
         stderr_file.close()
 
-    if takeover_holder[0] is not None and takeover_holder[0].exists():
+    # The run client can exit before the interrupt response reaches the viewer.
+    deadline = time.monotonic() + 12
+    while takeover_state() == "pending" and time.monotonic() < deadline:
+        time.sleep(.05)
+    if check_takeover():
         termination = "human_takeover"
+    if takeover_holder[0] is not None:
         takeover_holder[0].unlink(missing_ok=True)
 
+    store.update(changes=git_workspace.changes(before, workspace))
     observed = stats["sessions"]
     store.update(exit_code=exit_code,
                  text=(stats["last_text"] or "")[:FINAL_TEXT_LIMIT],
+                 text_truncated=len(stats["last_text"] or "") > FINAL_TEXT_LIMIT,
                  parse_errors=stats["parse_errors"],
                  observed_session_id=stats["first_session"],
                  termination=termination,
@@ -1275,39 +662,44 @@ def execute_turn(record: dict, store: StateStore, args: argparse.Namespace, work
     if verification["status"] not in ("verified", "adopted"):
         return _report(store, f"model verification {verification['status']}", exit_code, backend,
                        verification=verification)
+    # Only retire MCP scratch data after the native session export was verified.
+    if args.startup_file and not stats["parse_errors"]:
+        try:
+            files = [events_path]
+            if not stderr_path.stat().st_size:
+                files.append(stderr_path)
+            storage.release_logs(record, files, lambda fields: store.update(**fields), Path.unlink)
+        except OSError:
+            pass  # a Windows reader may still own the file
     finalize(store, "completed", verification=verification, verified_model=verified_model,
-             error=None, needs_review=False, acceptance="pending")
+             error=None, needs_review=False)
     return 0
 
 
-def load_record(state_path: Path) -> dict:
-    """Load a task state record from disk."""
-    return json.loads(state_path.read_text(encoding="utf-8"))
-
-
-def _validate_continuation(record: dict, args: argparse.Namespace, workspace: Path, backend: dict) -> None:
-    """Validate a loaded record for continue/recover while the exclusive lock is held."""
-    existing_backend = validate_backend(record.get("backend"))
-    if record.get("workspace") != str(workspace) or record.get("model") != args.model:
+def validate_continuation(record, action, workspace, model, backend, *,
+                          acknowledge_inspected, acknowledge_session_idle):
+    """Check both before dispatch and under the executor's task lock."""
+    existing_backend = service.validate_backend(record.get("backend"))
+    if record.get("workspace") != str(workspace) or record.get("model") != model:
         raise ValueError("Continuation requires the original workspace and model")
     if existing_backend != backend:
         raise ValueError(
             "Backend mismatch: record uses "
             f"{existing_backend['kind']}; pass matching --standalone/--server or omit flags")
-    if args.action == "continue":
+    if action == "continue":
         if record.get("status") != "completed" or not record.get("session_id"):
             raise ValueError("Previous task did not complete; inspect its state before recovery")
         return
     if record.get("status") == "completed":
         raise ValueError("Completed tasks require continue, not recover")
-    if not args.acknowledge_inspected:
+    if not acknowledge_inspected:
         raise ValueError("Recovery requires --acknowledge-inspected after reviewing the workspace")
     if not record.get("session_id"):
         raise ValueError("Cannot recover without an existing session id; refusing to start fresh")
-    residue = [pid for pid in (record.get("wrapper_pid"), record.get("child_pid")) if pid_alive(pid)]
+    residue = [pid for pid in (record.get("wrapper_pid"), record.get("child_pid")) if processes.pid_alive(pid)]
     if residue:
         raise ValueError(f"Recovery blocked: residual live process {residue[0]}; inspect before recovery")
-    if backend["kind"] in ("service", "server") and not args.acknowledge_session_idle:
+    if backend["kind"] in ("service", "server") and not acknowledge_session_idle:
         raise ValueError(
             "Shared/service recovery requires --acknowledge-session-idle: killing this client does not "
             "stop the server session. A parent/operator must confirm the session is idle on the server.")
@@ -1315,7 +707,7 @@ def _validate_continuation(record: dict, args: argparse.Namespace, workspace: Pa
 
 def run_task(args: argparse.Namespace) -> int:
     """Execute run/continue/recover and print a compact result."""
-    validate_task(args.task)
+    storage.validate_task(args.task)
     if args.timeout < 0:
         raise ValueError("Timeout must be 0 (no cap) or positive")
     if args.stall_timeout <= 0:
@@ -1327,15 +719,15 @@ def run_task(args: argparse.Namespace) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
     state_path = state_dir / (args.task + ".json")
     lock_path = state_dir / (args.task + ".lock")
-    sync_backend = backend_from_args(args)
+    sync_backend = service.backend_from_args(args)
     prompt = Path(args.prompt_file).read_text(encoding="utf-8-sig")
     if not prompt.strip():
         raise ValueError("Prompt is empty")
-    prefix = command_prefix(args.opencode)
+    prefix = service.command_prefix(args.opencode)
 
     # The record is loaded and validated only while the exclusive lock is held (no TOCTOU).
-    preload = load_record(state_path) if (args.action != "run" and state_path.exists()) else None
-    token = acquire_lock(lock_path, preload, allow_stale=(args.action == "recover"))
+    preload = storage.read_json(state_path) if (args.action != "run" and state_path.exists()) else None
+    token = storage.acquire_lock(lock_path, preload, allow_stale=(args.action == "recover"))
     try:
         if args.action == "run":
             if state_path.exists():
@@ -1343,27 +735,32 @@ def run_task(args: argparse.Namespace) -> int:
             record = {"task": args.task, "workspace": str(workspace), "model": args.model,
                       "backend": sync_backend, "session_id": reserved_session_id(args), "turn": 0,
                       "turns": [],
-                      "created_at": utc_now(), "acceptance": "pending"}
+                      "created_at": storage.utc_now()}
         else:
             if not state_path.exists():
                 raise ValueError("No task state found; use run for a new task")
-            record = load_record(state_path)
+            record = storage.read_json(state_path)
             if args.model is None:
                 # Inherit the route the task was created with, so only a deliberate change of model
                 # is rejected. A task created without a pinned model stays unpinned.
                 args.model = record.get("model")
-            _validate_continuation(record, args, workspace, sync_backend)
+            validate_continuation(record, args.action, workspace, args.model, sync_backend,
+                                  acknowledge_inspected=args.acknowledge_inspected,
+                                  acknowledge_session_idle=args.acknowledge_session_idle)
         # Record the budget this turn actually ran under, so a later reviewer can tell a deliberate
         # cap from a stall without reading the command line back out of the logs.
         record["limits"] = {"timeout": args.timeout, "stall_timeout": args.stall_timeout}
         turn = record.get("turn", 0) + 1
         begin_turn(record, turn)
-        store = StateStore(state_path, record)
+        record["dispatch_id"] = args.dispatch_id
+        store = storage.StateStore(state_path, record)
         store.update(**record)
-        if getattr(args, "startup_file", None):
-            write_json(Path(args.startup_file), {"accepted": True, "dispatch_id": args.dispatch_id,
+        if args.startup_file:
+            storage.write_json(Path(args.startup_file), {"accepted": True, "dispatch_id": args.dispatch_id,
                        "task": args.task, "turn": turn, "pid": os.getpid(),
+                       "workspace": str(workspace),
                        "session_id": record.get("session_id")})
+            args.startup_acknowledged = True
         try:
             code = execute_turn(record, store, args, workspace, sync_backend, prefix, prompt)
         except KeyboardInterrupt:
@@ -1379,46 +776,46 @@ def run_task(args: argparse.Namespace) -> int:
             raise
         snapshot = store.snapshot()
         print(json.dumps({
+            "workspace": str(workspace),
             "status": snapshot.get("status"), "task": args.task, "turn": snapshot.get("turn"),
             "session_id": snapshot.get("session_id"), "backend": snapshot.get("backend"),
             "verified_model": snapshot.get("verified_model"), "error": snapshot.get("error"),
-            "acceptance": snapshot.get("acceptance", "pending"),
             "server_session_may_be_running": snapshot.get("server_session_may_be_running", False),
             "text": snapshot.get("text"), "events_path": snapshot.get("events_path"),
             "stderr_path": snapshot.get("stderr_path"), "state_path": str(state_path),
         }, ensure_ascii=False))
         return code
     finally:
-        release_lock(lock_path, token)
+        storage.release_lock(lock_path, token)
         if sync_backend.get("kind") == "service":
             try:
-                maybe_stop_managed_service(prefix, state_dir)
-            except Exception:
+                service.maybe_stop_managed_service(prefix, state_dir)
+            except (OSError, RuntimeError, ValueError):
                 pass
 
 
-def status_snapshot(args: argparse.Namespace) -> dict:
+def status_snapshot(task, state_dir, stale_seconds=DEFAULT_STALE_SECONDS, *, include_usage=False) -> dict:
     """Read-only status of one task; never starts OpenCode and never infers test success."""
-    validate_task(args.task)
-    state_dir = Path(args.state_dir).expanduser().resolve()
-    state_path = state_dir / (args.task + ".json")
-    lock_path = state_dir / (args.task + ".lock")
+    storage.validate_task(task)
+    state_dir = Path(state_dir).expanduser().resolve()
+    state_path = state_dir / (task + ".json")
+    lock_path = state_dir / (task + ".lock")
     if not state_path.exists():
-        return {"task": args.task, "state": "missing", "state_path": str(state_path),
+        return {"task": task, "state": "missing", "state_path": str(state_path),
                           "backend": None, "verification": None, "needs_review": True,
-                          "acceptance": "pending", "evidence": {"state": str(state_path)}}
-    record = load_record(state_path)
+                          "evidence": {"state": str(state_path)}}
+    record = storage.read_json(state_path)
     status = record.get("status", "unknown")
-    backend = describe_backend(record.get("backend"))
-    heartbeat_age = age_seconds(record.get("heartbeat_at"))
-    activity_age = age_seconds(record.get("last_event_at"))
-    lock_record = read_lock(lock_path)
+    backend = service.describe_backend(record.get("backend"))
+    heartbeat_age = storage.age_seconds(record.get("heartbeat_at"))
+    activity_age = storage.age_seconds(record.get("last_event_at"))
+    lock_record = storage.read_lock(lock_path)
     owner = lock_record.get("pid") if lock_record else None
     pids = [record.get("wrapper_pid"), record.get("child_pid")]
-    alive = pid_alive(owner) or any(pid_alive(pid) for pid in pids)
+    alive = processes.pid_alive(owner) or any(processes.pid_alive(pid) for pid in pids)
     if status == "running":
         liveness_state = "alive" if alive else "unknown"
-        possibly_stale = (not alive) or heartbeat_age is None or heartbeat_age > args.stale_seconds
+        possibly_stale = (not alive) or heartbeat_age is None or heartbeat_age > stale_seconds
         if possibly_stale and alive:
             liveness_state = "possibly_stale"
     else:
@@ -1430,9 +827,10 @@ def status_snapshot(args: argparse.Namespace) -> dict:
         "events": record.get("events_path"),
         "stderr": record.get("stderr_path"),
     }
-    return {
-        "task": args.task,
+    result = {
+        "task": task,
         "state": status,
+        "workspace": record.get("workspace"), "changes": git_workspace.summary(record.get("changes")),
         "state_path": str(state_path),
         "liveness": {"state": liveness_state, "applicable": status == "running", "alive": alive,
                      "possibly_stale": possibly_stale, "heartbeat_age_seconds": heartbeat_age,
@@ -1448,15 +846,17 @@ def status_snapshot(args: argparse.Namespace) -> dict:
         "turn": record.get("turn"),
         "updated_at": record.get("updated_at"),
         "verification": {"status": verification.get("status"), "verified_model": record.get("verified_model")},
-        "acceptance": record.get("acceptance", "pending"),
         "needs_review": bool(record.get("needs_review") or status not in ("completed",)),
         "server_session_may_be_running": bool(record.get("server_session_may_be_running")),
         "evidence": evidence,
     }
+    if include_usage:
+        result["usage"] = storage.usage(task, record, state_dir)
+    return result
 
 
 def do_status(args: argparse.Namespace) -> int:
-    print(json.dumps(status_snapshot(args), ensure_ascii=False))
+    print(json.dumps(status_snapshot(args.task, args.state_dir, args.stale_seconds), ensure_ascii=False))
     return 0
 
 
@@ -1517,10 +917,17 @@ def main(argv: Optional[list] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.action == "status":
         return do_status(args)
-    for required in ("workspace", "prompt_file"):
-        if not getattr(args, required):
-            raise ValueError(f"--{required.replace('_', '-')} is required for {args.action}")
-    return run_task(args)
+    args.startup_acknowledged = False
+    try:
+        for required in ("workspace", "prompt_file"):
+            if not getattr(args, required):
+                raise ValueError(f"--{required.replace('_', '-')} is required for {args.action}")
+        return run_task(args)
+    except Exception as failure:
+        if args.startup_file and not args.startup_acknowledged:
+            storage.write_json(Path(args.startup_file), {
+                "accepted": False, "dispatch_id": args.dispatch_id, "error": str(failure)})
+        raise
 
 
 if __name__ == "__main__":
@@ -1528,10 +935,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as failure:
-        if "--startup-file" in sys.argv:
-            startup = Path(sys.argv[sys.argv.index("--startup-file") + 1])
-            dispatch_id = sys.argv[sys.argv.index("--dispatch-id") + 1]
-            if not startup.exists():
-                write_json(startup, {"accepted": False, "dispatch_id": dispatch_id, "error": str(failure)})
         print(json.dumps({"status": "error", "error": str(failure)}, ensure_ascii=False))
         sys.exit(1)

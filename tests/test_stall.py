@@ -104,8 +104,8 @@ class StallTest(unittest.TestCase):
     # ---- explicit caps and existing semantics ------------------------------
 
     def test_explicit_timeout_still_caps(self):
-        result = self.run_delegate("--model", MODEL, "--timeout", "2",
-                                   env={"FAKE_MODE": "hang"}, timeout=40)
+        self.run_delegate("--model", MODEL, "--timeout", "2",
+                          env={"FAKE_MODE": "hang"}, timeout=40)
         record = read_json(self.state / "t1.json")
         self.assertEqual(record["status"], "needs_review")
         self.assertEqual(record["termination"], "timeout")
@@ -128,11 +128,11 @@ class PsCpuProbeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         sys.path.insert(0, str(ROOT / "scripts"))
-        import delegate  # noqa: E402  (path set up above)
-        cls.delegate = delegate
+        import processes  # noqa: E402  (path set up above)
+        cls.processes = processes
 
     def test_parses_ps_cputime_tokens(self):
-        parse = self.delegate._parse_ps_cputime
+        parse = self.processes._parse_ps_cputime
         self.assertAlmostEqual(parse("0:00.05"), 0.05)
         self.assertAlmostEqual(parse("12:34.56"), 754.56)
         self.assertAlmostEqual(parse("1:02:03.45"), 3723.45)
@@ -146,12 +146,12 @@ class PsCpuProbeTest(unittest.TestCase):
             "  400   1 9:00.00",   # unrelated process must not be counted
             "  500   1 9:00.00",
         ])
-        total = self.delegate._ps_tree_cpu_from_output(output, 100)
+        total = self.processes._ps_tree_cpu_from_output(output, 100)
         self.assertAlmostEqual(total, 3.60)
 
     def test_unknown_pid_reports_unavailable(self):
         output = "  400   1 9:00.00"
-        self.assertIsNone(self.delegate._ps_tree_cpu_from_output(output, 999))
+        self.assertIsNone(self.processes._ps_tree_cpu_from_output(output, 999))
 
 
 if __name__ == "__main__":

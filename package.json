@@ -1,6 +1,6 @@
 {
   "name": "opencode-delegate",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Delegate bounded tasks from any MCP client to a local OpenCode worker, so premium model quota is spent on scoping and review instead of execution.",
   "license": "MIT",
   "author": "Upstream17",
@@ -14,6 +14,12 @@
     "references/operations.md",
     "scripts/delegate.py",
     "scripts/runtime.py",
+    "scripts/history.py",
+    "scripts/processes.py",
+    "scripts/service.py",
+    "scripts/storage.py",
+    "scripts/viewer.py",
+    "scripts/workspace.py",
     "scripts/oc_admin.py",
     "agents/openai.yaml",
     "mcp_server.py",
@@ -27,7 +33,7 @@
     "node": ">=16"
   },
   "scripts": {
-    "test": "node tests/test_launcher.cjs"
+    "test": "node tests/test_launcher.cjs && node tests/test_takeover.mjs"
   },
   "keywords": [
     "mcp",

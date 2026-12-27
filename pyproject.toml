@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opencode-delegate"
-version = "0.4.2"
+version = "0.5.0"
 description = "Delegate bounded tasks from any MCP client to a local OpenCode worker, so premium model quota is spent on scoping and review instead of execution."
 readme = "README.md"
 license = { text = "MIT" }
@@ -39,6 +39,12 @@ bypass-selection = true
 "mcp_server.py" = "opencode_delegate/mcp_server.py"
 "mcp_probe.py" = "opencode_delegate/mcp_probe.py"
 "scripts/delegate.py" = "opencode_delegate/scripts/delegate.py"
+"scripts/history.py" = "opencode_delegate/scripts/history.py"
+"scripts/processes.py" = "opencode_delegate/scripts/processes.py"
+"scripts/service.py" = "opencode_delegate/scripts/service.py"
+"scripts/storage.py" = "opencode_delegate/scripts/storage.py"
+"scripts/viewer.py" = "opencode_delegate/scripts/viewer.py"
+"scripts/workspace.py" = "opencode_delegate/scripts/workspace.py"
 "scripts/runtime.py" = "opencode_delegate/scripts/runtime.py"
 "scripts/oc_admin.py" = "opencode_delegate/scripts/oc_admin.py"
 "bridge/package.json" = "opencode_delegate/bridge/package.json"
@@ -56,6 +62,12 @@ include = [
     "/mcp_probe.py",
     "/scripts/delegate.py",
     "/scripts/runtime.py",
+    "/scripts/history.py",
+    "/scripts/processes.py",
+    "/scripts/service.py",
+    "/scripts/storage.py",
+    "/scripts/viewer.py",
+    "/scripts/workspace.py",
     "/scripts/oc_admin.py",
     "/bridge/package.json",
     "/bridge/tui.ts",

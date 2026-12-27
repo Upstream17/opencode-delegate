@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import delegate
+
 DELEGATE = ROOT / "scripts" / "delegate.py"
 FAKE = Path(__file__).resolve().parent / "fake_opencode.py"
 # Pin a model whenever a test needs route verification to be observable. With no --model the
@@ -523,11 +524,11 @@ class DelegateTest(unittest.TestCase):
         self.assertIn("lock", result.stdout + result.stderr)
         self.assertEqual((self.state / "leg.json").read_bytes(), before)
 
-    def test_completed_turn_requires_parent_acceptance(self):
+    def test_completed_turn_omits_parent_acceptance(self):
         self.run_delegate(task="acc")
         record = read_json(self.state / "acc.json")
         self.assertEqual(record["status"], "completed")
-        self.assertEqual(record["acceptance"], "pending")
+        self.assertNotIn("acceptance", record)
         self.assertFalse(record["needs_review"])
 
     def test_timeout_sets_server_session_flag(self):

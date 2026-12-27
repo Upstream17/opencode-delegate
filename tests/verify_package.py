@@ -1,11 +1,11 @@
 """Check the actual npm tarball allowlist and launch it from a clean extracted directory."""
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tarfile
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 allowed = set(json.loads((ROOT / 'package.json').read_text())['files']) | {'package.json'}

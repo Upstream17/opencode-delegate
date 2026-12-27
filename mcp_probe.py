@@ -7,6 +7,8 @@ server. Every path resolves relative to this file, so a copy works anywhere.
 Usage: python mcp_probe.py <call-timeout-seconds> <tool> [json-args]
 """
 
+from __future__ import annotations
+
 import json
 import os
 import queue
@@ -31,8 +33,8 @@ def reader(stream, out: queue.Queue) -> None:
 
 def main() -> int:
     call_timeout = float(sys.argv[1]) if len(sys.argv) > 1 else 90.0
-    tool = sys.argv[2] if len(sys.argv) > 2 else "oc_service"
-    args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {"action": "status"}
+    tool = sys.argv[2] if len(sys.argv) > 2 else "oc_inspect"
+    args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {"action": "tasks", "limit": 1}
 
     proc = subprocess.Popen(
         [PY, str(SERVER)],

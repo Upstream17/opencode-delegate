@@ -11,7 +11,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import processes
 import runtime  # noqa: E402
+import service
 
 
 class ConfigSourcesTest(unittest.TestCase):
@@ -48,12 +50,12 @@ class ConfigSourcesTest(unittest.TestCase):
 
 class OpenCodeDefaultModelTest(unittest.TestCase):
     def setUp(self):
-        prefix = mock.patch.object(runtime.delegate, "command_prefix", return_value=["opencode"])
+        prefix = mock.patch.object(service, "command_prefix", return_value=["opencode"])
         prefix.start()
         self.addCleanup(prefix.stop)
 
     def _blocking(self, payload, code=0, timed_out=False):
-        return mock.patch.object(runtime.delegate, "run_blocking",
+        return mock.patch.object(processes, "run_blocking",
                                  return_value=(code, payload, "", timed_out))
 
     def test_reads_the_configured_default(self):
@@ -77,7 +79,7 @@ class OpenCodeDefaultModelTest(unittest.TestCase):
             self.assertIsNone(runtime.opencode_default_model("C:/work"))
         with self._blocking("[]", timed_out=True):
             self.assertIsNone(runtime.opencode_default_model("C:/work"))
-        with mock.patch.object(runtime.delegate, "command_prefix", side_effect=ValueError("missing")):
+        with mock.patch.object(service, "command_prefix", side_effect=ValueError("missing")):
             self.assertIsNone(runtime.opencode_default_model("C:/work"))
 
 

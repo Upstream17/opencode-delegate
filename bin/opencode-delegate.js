@@ -13,7 +13,8 @@
 const { spawn, spawnSync } = require('node:child_process')
 const path = require('node:path')
 
-const SERVER = path.join(__dirname, '..', 'mcp_server.py')
+const admin = process.argv[2] === 'admin'
+const SERVER = path.join(__dirname, '..', admin ? 'scripts/oc_admin.py' : 'mcp_server.py')
 
 // Ordered discovery candidates; OC_DELEGATE_PYTHON overrides the whole list.
 const CANDIDATES = process.platform === 'win32'
@@ -43,7 +44,7 @@ if (!python) {
 }
 
 const [command, prefix] = python
-const child = spawn(command, [...prefix, SERVER, ...process.argv.slice(2)], {
+const child = spawn(command, [...prefix, SERVER, ...process.argv.slice(admin ? 3 : 2)], {
   stdio: 'inherit',
   windowsHide: true,
   env: {

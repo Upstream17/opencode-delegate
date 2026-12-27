@@ -59,7 +59,10 @@ def handle_export(argv: list) -> int:
             sys.stdout.write('{"info":{"id":')
             sys.stdout.flush()
             return 0
-    document = {"info": {"id": session_id}, "messages": [{"model": model_route(DEFAULT_MODEL)}]}
+    document = {"info": {"id": session_id}, "messages": [
+        {"type": "user", "text": "test prompt"},
+        {"type": "assistant", "id": "msg_fake", "model": model_route(DEFAULT_MODEL),
+         "content": [{"type": "text", "text": "hello world"}]}]}
     sys.stdout.write(json.dumps(document))
     sys.stdout.flush()
     return 0
@@ -75,11 +78,14 @@ def handle_run() -> int:
         session_id = None
 
     def text(value: str):
-        payload = {"type": "text", "part": {"type": "text", "text": value}}
+        payload = {"type": "text", "part": {"type": "text", "text": value, "messageID": "msg_fake"}}
         if session_id:
             payload["sessionID"] = session_id
         return payload
 
+    if mode == "write_cwd" and sys.argv[1:2] == ["run"]:
+        with open("tracked.txt", "a", encoding="utf8") as out:
+            out.write(session_id)
     if mode == "stream":
         emit(text("start"))
         time.sleep(5.0)
