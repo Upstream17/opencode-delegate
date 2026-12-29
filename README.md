@@ -2,36 +2,93 @@
 
 **Delegate to OpenCode. Watch it work. Take over anytime.**
 
-Give your MCP agent a local [OpenCode](https://opencode.ai) worker. Your agent can keep planning and reviewing while OpenCode runs tests or edits code in a terminal you can take over.
+Ask Codex to “have OpenCode run the tests and explain what failed.” opencode-delegate sends the task to OpenCode on your machine and brings the result back to the same chat.
 
 [![PyPI](https://img.shields.io/pypi/v/opencode-delegate?label=PyPI)](https://pypi.org/project/opencode-delegate/)
 [![npm](https://img.shields.io/npm/v/opencode-delegate)](https://www.npmjs.com/package/opencode-delegate)
 [![License](https://img.shields.io/badge/license-MIT-497db5)](LICENSE)
-· [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Tools](#mcp-tools)
+· [简体中文](README.zh-CN.md) · [Manual setup](#manual-setup) · [Verify setup](#verify-setup) · [Tools](#mcp-tools)
+
+## Quick start
+
+**Want an AI assistant to set it up?** Copy this request into an assistant that can read web pages and run commands on your computer. If yours only supports chat, follow [manual setup](#manual-setup).
+
+```text
+Install and verify https://github.com/Upstream17/opencode-delegate using the AI installation guide in the README.
+```
+
+Sign in and choose your model in OpenCode. Keep API keys out of chat. Both setup paths work without a source checkout or a separate skill. Verification uses model credits.
+
+<details>
+<summary>AI installation guide (for the assistant)</summary>
+
+1. Identify the operating system and target client. Check existing MCP settings, including any manager such as Magpie. Reuse an existing entry to avoid duplicates.
+2. Check `opencode --version` and `uvx --version` on the machine running the MCP server. Install missing tools using the steps below. Preserve existing model and client settings. Ask the user to handle sign-in, model selection or authorization when needed.
+3. Confirm OpenCode can answer a prompt. Register a local `stdio` server in the client with command `uvx` and one argument, `opencode-delegate`. Skip cloning, source installs and manually starting a background server.
+4. Reconnect MCP and check for `oc_run`. Run the read-only task in “Verify setup” and report the actual status and reply. If model access or a client restart blocks verification, explain what worked and what remains.
+
+</details>
 
 ![A new test task opens beside the README tab. A flowing border and AI CONTROL timer appear above the OpenCode input box.](https://raw.githubusercontent.com/Upstream17/opencode-delegate/main/assets/opencode-delegate.gif)
 
 *Press **Alt+T** to take over the active session. This edited OpenCode recording uses sample tab names and prompts.*
 
-## Why delegate?
+## Manual setup
 
-- **Use the models you already have.** Keep design and review with your main agent. Run repetitive work on the provider configured in OpenCode, using its own quota.
-- **Follow work in one terminal.** Each watched task gets a tab in the same workspace window. Switch tabs to check progress without leaving OpenCode.
-- **Keep setup small.** The Python server uses only the standard library. Your MCP client starts it over stdio, with no extra MCP port or dashboard to manage.
+**Already chatting with OpenCode and getting a version from `uvx --version`?** Skip to [step 3](#3-add-the-server-to-your-client).
 
-## Upgrading to 0.5.0
+### 1. Install OpenCode and try a prompt
 
-`uvx` and `npx` use the published packages. To run this checkout before publication, configure your MCP client to run Python with the absolute path to `mcp_server.py`. Restart the MCP connection and reopen managed viewers.
+OpenCode runs the tasks. Install the [OpenCode CLI](https://opencode.ai/docs) on the machine that will run the MCP server.
 
-- For scripts using 0.4.x, read `oc_result.status`. The duplicate `state` and unused `acceptance` fields were removed. Use `oc_inspect` with `action: "status"` for diagnostic paths when available.
-- A completed task accepts follow-up questions via `oc_continue`. After Alt+T, wait for the user to hand back an idle session, then inspect it before calling `oc_recover`.
-- Use `oc_inspect` with `action: "report"` and the task name for a Markdown transcript with caller labels. Existing reports keep their original links.
+If you have npm, open a terminal (PowerShell on Windows) and run these commands in order. If you need npm, install [Node.js LTS](https://nodejs.org/en/download) first and open a new terminal.
 
-## Quick start
+```sh
+npm install -g @opencode/cli
+opencode
+```
 
-First, confirm that [OpenCode](https://opencode.ai) can run a prompt on this machine. Install [uv](https://docs.astral.sh/uv/) for `uvx`, then add **one** of the following entries to your client.
+In OpenCode, type `Reply only with OK`. If you need to set up a model, use `/connect` to [connect a provider](https://opencode.ai/docs/providers/) and `/models` to pick a model.
 
-**Claude Desktop, Claude Code and other clients using `mcpServers`**
+Once you get a reply, you can close OpenCode. Your client will start the server for you.
+
+### 2. Install uv
+
+`uv` includes `uvx`, which downloads and runs the published opencode-delegate package on first connection.
+
+**Windows** users can run this in PowerShell.
+
+```powershell
+winget install --id=astral-sh.uv -e
+```
+
+**macOS or Linux** users with Homebrew can run `brew install uv`. Otherwise follow the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+
+Open a new terminal and run `uvx --version`. Continue once you see a version number.
+
+### 3. Add the server to your client
+
+Your client is the app where you ask for work. **Choose one method below.** If Magpie manages your MCP servers, add the entry only in Magpie.
+
+**Codex CLI** users can register the server with one terminal command.
+
+```sh
+codex mcp add opencode_delegate -- uvx opencode-delegate
+```
+
+**Graphical clients** let you add a local server in MCP settings. Fill in these fields and save.
+
+| Field | Value |
+|---|---|
+| Name | `opencode_delegate` |
+| Type | `stdio` (standard input and output) |
+| Command | `uvx` |
+| Arguments | `opencode-delegate` (one argument) |
+
+<details>
+<summary>Edit a configuration file directly (JSON or Codex TOML)</summary>
+
+For clients using `mcpServers`, add the `opencode_delegate` entry to the existing object. Keep your other servers.
 
 ```json
 {
@@ -44,7 +101,7 @@ First, confirm that [OpenCode](https://opencode.ai) can run a prompt on this mac
 }
 ```
 
-**Codex** · `~/.codex/config.toml`
+For Codex, add this section to `~/.codex/config.toml` or update the existing entry.
 
 ```toml
 [mcp_servers.opencode_delegate]
@@ -52,11 +109,30 @@ command = "uvx"
 args = ["opencode-delegate"]
 ```
 
-Restart your client and check that it lists `oc_run`. Try a read-only task in an open project.
+</details>
 
-> Use opencode-delegate to check the README in this workspace. Open the TUI, find the documented test command, and quote the relevant line. Don't run commands or change files.
+## Verify setup
 
-If the project has no README, the worker should report that. On macOS and Linux, see [platform support](#platform-support) before requesting the TUI.
+Reconnect MCP or restart your client. Look for `oc_run` in its tools. Open a project and paste this into **your usual AI chat**. The test uses model quota.
+
+```text
+Use opencode-delegate to ask OpenCode to reply only with “Delegation OK” without reading or writing files or using tools. Wait for completion and show me the task status and the worker's exact reply.
+```
+
+If you see `completed` and “Delegation OK”, your client can send tasks to OpenCode and receive the result.
+
+| What happened? | What to do |
+|---|---|
+| `uvx opencode-delegate` appears to hang | The server is waiting for a client. Running it by itself doesn't register it. Press Ctrl+C and follow [step 3](#3-add-the-server-to-your-client). |
+| My terminal finds `uvx` but my client can't | Quit and reopen the client. If needed, run `where.exe uvx` on Windows or `command -v uvx` on macOS or Linux. Put the full path in the command field. |
+| I see `oc_run` but get no answer | Check that OpenCode can answer directly in step 1. If you have a task ID, check its status before retrying. |
+| No terminal window opened | Windows shows the viewer by default. macOS and Linux run in the background by default. See [platform support](#platform-support). |
+
+## Why delegate?
+
+- **Use the models you already have.** Keep design and review with your main agent. Run repetitive work on the provider configured in OpenCode, using its own quota.
+- **Follow work in one terminal.** Each watched task gets a tab in the same workspace window. Switch tabs to check progress without leaving OpenCode.
+- **Keep setup small.** The Python server uses only the standard library. Your MCP client starts it over stdio, with no extra MCP port or dashboard to manage.
 
 ## How it works
 
@@ -95,54 +171,6 @@ Taking over signals `human_takeover` to the parent agent. It should wait for you
 | Linux | Headless | Experimental. Set `watch: true` in a graphical session with a supported terminal such as Kitty or GNOME Terminal. |
 
 Set `watch: false` for a single headless task. If the worker was accepted but the tab failed to open, retry `oc_watch` with the same task name. Repeating `oc_run` with a new name would duplicate the work.
-
-## Other installation options
-
-<details>
-<summary>Alternative: install via npm / npx (requires Node.js 16+ and Python 3.9+)</summary>
-
-The launcher discovers an existing Python installation.
-
-```bash
-npm install -g opencode-delegate
-```
-
-Register it in `mcpServers` as `{ "command": "opencode-delegate", "args": [] }`, or use the following configuration to skip the global install.
-
-```json
-{ "command": "npx", "args": ["-y", "opencode-delegate"] }
-```
-
-</details>
-
-<details>
-<summary>Other clients and Windows startup troubleshooting</summary>
-
-To skip environment setup at launch, run `uv tool install opencode-delegate` once and configure `opencode-delegate` with no arguments. A Windows host or launcher may still open a console.
-
-Zed uses `context_servers` in its settings, with the same command and arguments. Configuration
-locations differ by client. Follow that client's MCP schema.
-
-If a Windows client cannot find the global command, restart it to refresh PATH. If it cannot execute
-npm's `.cmd` shim, run `npm root -g` to find the package location, then configure `node.exe` with
-`<npm-global-directory>/opencode-delegate/bin/opencode-delegate.js` as its argument. This is a
-compatibility fallback for certain clients, not a prerequisite for every installation.
-</details>
-
-<details>
-<summary>Source install and optional skill (developers)</summary>
-
-```bash
-git clone https://github.com/Upstream17/opencode-delegate.git
-```
-
-Set your client's command to a Python interpreter and its argument to the absolute path of
-`mcp_server.py` in the checkout. For Windows TOML paths, use single-quoted literal strings.
-
-Agents that support skill directories can also place the checkout in their skill root. The MCP
-server and skill can be used independently. State/logs live in the user directory. The installation
-directory does not need to be writable. See environment variables below.
-</details>
 
 ## MCP tools
 
@@ -208,6 +236,47 @@ Acknowledgement releases the temporary prompt and receipt. Verified successful M
 
 Use `storage` for usage and `reports` to open the folder. Run `cleanup` without `--dry-run` to remove recognized verified scratch files and legacy logs. `purge --yes` also removes inactive task records and diagnostics, losing lookup by task name. Only add `--include-reports` to delete generated reports. Active or possibly running tasks, unknown files and coordination locks may remain. Uninstalling or unregistering the MCP server leaves local state in place. Manage it before uninstalling. Neither command removes OpenCode databases or worktrees.
 
+## Upgrading to 0.5.0
+
+Reconnect MCP and reopen managed viewers after updating.
+
+- For scripts using 0.4.x, read `oc_result.status`. The duplicate `state` and unused `acceptance` fields were removed. Use `oc_inspect` with `action: "status"` for diagnostic paths when available.
+- A completed task accepts follow-up questions via `oc_continue`. After Alt+T, wait for the user to hand back an idle session, then inspect it before calling `oc_recover`.
+- Use `oc_inspect` with `action: "report"` and the task name for a Markdown transcript with caller labels. Existing reports keep their original links.
+
+## Other installation options
+
+<details>
+<summary>Alternative: install via npm / npx (requires Node.js 16+ and Python 3.9+)</summary>
+
+The launcher discovers an existing Python installation.
+
+```bash
+npm install -g opencode-delegate
+```
+
+Register it in `mcpServers` as `{ "command": "opencode-delegate", "args": [] }`, or use the following configuration to skip the global install.
+
+```json
+{ "command": "npx", "args": ["-y", "opencode-delegate"] }
+```
+
+</details>
+
+<details>
+<summary>Other clients and Windows startup troubleshooting</summary>
+
+To skip environment setup at launch, run `uv tool install opencode-delegate` once and configure `opencode-delegate` with no arguments. A Windows host or launcher may still open a console.
+
+Zed uses `context_servers` in its settings, with the same command and arguments. Configuration
+locations differ by client. Follow that client's MCP schema.
+
+If a Windows client cannot find the global command, restart it to refresh PATH. If it cannot execute
+npm's `.cmd` shim, run `npm root -g` to find the package location, then configure `node.exe` with
+`<npm-global-directory>/opencode-delegate/bin/opencode-delegate.js` as its argument. This is a
+compatibility fallback for certain clients, not a prerequisite for every installation.
+</details>
+
 ## Advanced configuration
 
 <details>
@@ -251,6 +320,21 @@ uvx --from opencode-delegate opencode-delegate-admin service status
 - The viewer loads its plugin through the child environment, leaving global OpenCode settings unchanged.
 
 ## Development
+
+<details>
+<summary>Source install and optional skill (developers)</summary>
+
+```bash
+git clone https://github.com/Upstream17/opencode-delegate.git
+```
+
+Set your client's command to a Python interpreter and its argument to the absolute path of
+`mcp_server.py` in the checkout. For Windows TOML paths, use single-quoted literal strings.
+
+Agents that support skill directories can also place the checkout in their skill root. The MCP
+server and skill can be used independently. State/logs live in the user directory. The installation
+directory does not need to be writable. See environment variables below.
+</details>
 
 Use Git and Node.js 24 for the offline suite.
 
