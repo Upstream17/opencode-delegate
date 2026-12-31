@@ -25,6 +25,11 @@ jobs:
       - name: Check release tag
         if: github.event_name == 'release'
         run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+      - name: Check MCP Registry metadata
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          jq -e --arg v "$version" '.version == $v and .packages[0].version == $v' server.json
+          grep -F "mcp-name: $(jq -r .name server.json) " README.md
       - name: Build and verify packages
         run: |
           python -m pip install build twine
@@ -77,3 +82,19 @@ jobs:
           name: npm-dist
           path: npm-dist/
       - run: npm publish ./npm-dist/*.tgz --access public --ignore-scripts
+
+  registry:
+    needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish PyPI entry to the MCP Registry
+        run: |
+          curl -fsSL --retry 3 https://github.com/modelcontextprotocol/registry/releases/download/v1.8.63/mcp-publisher_linux_amd64.tar.gz -o publisher.tar.gz
+          echo "f941fe70294f400d98705b584c889d68172409eca22b392cc1e0a59eaf2ae043  publisher.tar.gz" | sha256sum -c -
+          tar -xzf publisher.tar.gz mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

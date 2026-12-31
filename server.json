@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Upstream17/opencode-delegate",
+  "title": "OpenCode Delegate",
+  "description": "Delegate tasks to the local OpenCode CLI, watch progress, take over sessions and retrieve results.",
+  "repository": {
+    "url": "https://github.com/Upstream17/opencode-delegate",
+    "source": "github"
+  },
+  "version": "0.5.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "opencode-delegate",
+      "version": "0.5.1",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}

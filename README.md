@@ -350,3 +350,5 @@ For the npm release check, run `npm pack --ignore-scripts` and pass the resultin
 ## License
 
 [MIT](LICENSE)
+
+<!-- mcp-name: io.github.Upstream17/opencode-delegate -->
